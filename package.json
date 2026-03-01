@@ -1,0 +1,14 @@
+{
+  "name": "ctma-lims-server",
+  "version": "0.1.0",
+  "description": "Multi-team LIMS backend with RBAC and SQL storage",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "run:fresh": "sh -c 'PORT_TO_KILL=\"${PORT:-3000}\"; PIDS=\"$(lsof -ti tcp:$PORT_TO_KILL)\"; if [ -n \"$PIDS\" ]; then kill $PIDS; fi; node src/server.js'"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

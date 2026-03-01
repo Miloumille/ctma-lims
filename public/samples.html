@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CTMA LIMS | Samples</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <a class="brand" href="/dashboard.html" aria-label="CTMA LIMS">
+            <img class="brand-logo" src="/assets/brand/ctma-logo.png" alt="CTMA LIMS" />
+          </a>
+          <div class="mode-inline">
+            <select id="global-mode-select" aria-label="Source mode"></select>
+          </div>
+          <nav id="top-nav" class="top-nav"></nav>
+        </div>
+
+        <div class="topbar-right">
+          <div class="profile-wrap">
+            <button id="profile-menu-btn" class="profile-btn" type="button" aria-haspopup="true" aria-expanded="false">
+              <span id="profile-avatar" class="profile-avatar">U</span>
+              <span id="user-meta" class="profile-meta"></span>
+              <span class="profile-caret">▾</span>
+            </button>
+            <div id="profile-menu" class="profile-menu hidden">
+              <a class="profile-item" href="/profile.html#account">My Account</a>
+              <a class="profile-item" href="/profile.html#preferences">Preferences</a>
+              <a class="profile-item" href="/profile.html#security">Security</a>
+              <a class="profile-item" href="/profile.html#sessions">Sessions</a>
+              <button id="profile-logout-btn" class="profile-item profile-danger" type="button">Sign out</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main class="page-content">
+        <section class="panel">
+          <div class="sample-toolbar">
+            <div class="sample-actions">
+              <div class="search-field">
+                <span class="search-field-icon" aria-hidden="true">⌕</span>
+                <input id="samples-query" placeholder="Search in all columns" />
+              </div>
+            </div>
+            <div class="actions-row">
+              <button id="export-samples-btn" class="btn ghost" type="button">Export CSV</button>
+              <button id="add-sample-btn" class="btn">+ Add Sample</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead id="samples-table-head"></thead>
+              <tbody id="samples-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+
+      <p id="status" class="status"></p>
+    </div>
+
+    <div id="sample-modal" class="modal">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="sample-modal-title">Create Sample</h3>
+          <button id="sample-modal-close" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+
+        <form id="sample-form" class="form-grid">
+          <div class="grid-2">
+            <label>
+              Source (filtered by mode)
+              <select id="sample-source-id" name="sourceId"></select>
+            </label>
+            <label>
+              Team
+              <select id="sample-team-id" name="teamId"></select>
+            </label>
+          </div>
+
+          <div class="grid-2">
+            <label>
+              Sample code (optional)
+              <input name="code" placeholder="Auto if empty" />
+            </label>
+            <label>
+              Status
+              <select name="status">
+                <option value="RECEIVED">RECEIVED</option>
+                <option value="IN_PROGRESS">IN_PROGRESS</option>
+                <option value="COMPLETE">COMPLETE</option>
+                <option value="ARCHIVED">ARCHIVED</option>
+              </select>
+            </label>
+          </div>
+
+          <label>
+            Location
+            <input name="location" placeholder="Rack / freezer / shelf" />
+          </label>
+
+          <div class="actions-row">
+            <button id="sample-modal-cancel" type="button" class="btn ghost">Cancel</button>
+            <button id="sample-submit-btn" type="submit" class="btn">Create sample</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script type="module" src="/js/samples.js"></script>
+  </body>
+</html>

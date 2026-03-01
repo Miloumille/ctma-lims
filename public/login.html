@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CTMA LIMS | Login</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body class="login-body">
+    <main class="login-shell">
+      <section class="login-hero">
+        <div class="login-brand">
+          <img class="login-logo" src="/assets/brand/ctma-logo.png" alt="CTMA LIMS" />
+        </div>
+        <p>
+          Organized patient, mosquito, microorganism, and environmental source tracking with secured team-level access and clear
+          sample traceability.
+        </p>
+      </section>
+
+      <section class="login-card">
+        <div class="tab-row">
+          <button id="tab-login" class="tab active">Login</button>
+          <button id="tab-register" class="tab">Register</button>
+        </div>
+
+        <form id="login-form" class="form-grid">
+          <label>
+            Username
+            <input name="username" required autocomplete="username" />
+          </label>
+          <label>
+            Password
+            <input name="password" type="password" required autocomplete="current-password" />
+          </label>
+          <button class="btn" type="submit">Sign in</button>
+        </form>
+
+        <form id="register-form" class="form-grid hidden">
+          <label>
+            Full name
+            <input name="fullName" required autocomplete="name" />
+          </label>
+          <label>
+            Username
+            <input name="username" required autocomplete="username" />
+          </label>
+          <label>
+            Email
+            <input name="email" type="email" autocomplete="email" />
+          </label>
+          <label>
+            Password (min 8)
+            <input name="password" type="password" required autocomplete="new-password" />
+          </label>
+          <label>
+            Requested role
+            <select name="requestedRole">
+              <option value="TECHNICIAN">Technician</option>
+              <option value="SCIENTIST">Scientist</option>
+              <option value="MANAGER">Manager</option>
+            </select>
+          </label>
+          <button class="btn" type="submit">Create account</button>
+        </form>
+
+        <p class="hint">Bootstrap admin: <code>admin</code> / <code>admin</code></p>
+        <p id="status" class="status"></p>
+      </section>
+    </main>
+
+    <script type="module" src="/js/login.js"></script>
+  </body>
+</html>

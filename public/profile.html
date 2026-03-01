@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CTMA LIMS | Profile</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <a class="brand" href="/dashboard.html" aria-label="CTMA LIMS">
+            <img class="brand-logo" src="/assets/brand/ctma-logo.png" alt="CTMA LIMS" />
+          </a>
+          <div class="mode-inline">
+            <select id="global-mode-select" aria-label="Source mode"></select>
+          </div>
+          <nav id="top-nav" class="top-nav"></nav>
+        </div>
+
+        <div class="topbar-right">
+          <div class="profile-wrap">
+            <button id="profile-menu-btn" class="profile-btn" type="button" aria-haspopup="true" aria-expanded="false">
+              <span id="profile-avatar" class="profile-avatar">U</span>
+              <span id="user-meta" class="profile-meta"></span>
+              <span class="profile-caret">▾</span>
+            </button>
+            <div id="profile-menu" class="profile-menu hidden">
+              <a class="profile-item" href="/profile.html#account">My Account</a>
+              <a class="profile-item" href="/profile.html#preferences">Preferences</a>
+              <a class="profile-item" href="/profile.html#security">Security</a>
+              <a class="profile-item" href="/profile.html#sessions">Sessions</a>
+              <button id="profile-logout-btn" class="profile-item profile-danger" type="button">Sign out</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main class="page-content">
+        <section id="account" class="panel">
+          <h1 id="page-title"></h1>
+          <h2>Account</h2>
+          <form id="profile-form" class="form-grid compact">
+            <label>
+              Username
+              <input id="profile-username" disabled />
+            </label>
+            <label>
+              Full name
+              <input id="profile-full-name" required />
+            </label>
+            <label>
+              Email
+              <input id="profile-email" type="email" />
+            </label>
+            <label>
+              Role
+              <input id="profile-role" disabled />
+            </label>
+            <button class="btn" type="submit">Save profile</button>
+          </form>
+        </section>
+
+        <section id="preferences" class="panel">
+          <h2>Preferences</h2>
+          <form id="preferences-form" class="form-grid compact">
+            <label>
+              Default source mode
+              <select id="pref-default-mode"></select>
+            </label>
+            <label>
+              Date format
+              <select id="pref-date-format">
+                <option value="locale">Local format</option>
+                <option value="iso">ISO (YYYY-MM-DD)</option>
+              </select>
+            </label>
+            <button class="btn" type="submit">Save preferences</button>
+          </form>
+        </section>
+
+        <section id="security" class="panel">
+          <h2>Security</h2>
+          <form id="password-form" class="form-grid compact">
+            <label>
+              Current password
+              <input id="current-password" type="password" required />
+            </label>
+            <label>
+              New password
+              <input id="new-password" type="password" required minlength="8" />
+            </label>
+            <label>
+              Confirm new password
+              <input id="confirm-password" type="password" required minlength="8" />
+            </label>
+            <button class="btn" type="submit">Change password</button>
+          </form>
+        </section>
+
+        <section id="sessions" class="panel">
+          <h2>Sessions</h2>
+          <p class="muted">Revoke all sessions across devices and browsers.</p>
+          <button id="logout-all-btn" class="btn ghost" type="button">Sign out everywhere</button>
+        </section>
+      </main>
+
+      <p id="status" class="status"></p>
+    </div>
+
+    <script type="module" src="/js/profile.js"></script>
+  </body>
+</html>

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CTMA LIMS | GeoData</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <a class="brand" href="/dashboard.html" aria-label="CTMA LIMS">
+            <img class="brand-logo" src="/assets/brand/ctma-logo.png" alt="CTMA LIMS" />
+          </a>
+          <div class="mode-inline">
+            <select id="global-mode-select" aria-label="Source mode"></select>
+          </div>
+          <nav id="top-nav" class="top-nav"></nav>
+        </div>
+
+        <div class="topbar-right">
+          <div class="profile-wrap">
+            <button id="profile-menu-btn" class="profile-btn" type="button" aria-haspopup="true" aria-expanded="false">
+              <span id="profile-avatar" class="profile-avatar">U</span>
+              <span id="user-meta" class="profile-meta"></span>
+              <span class="profile-caret">▾</span>
+            </button>
+            <div id="profile-menu" class="profile-menu hidden">
+              <a class="profile-item" href="/profile.html#account">My Account</a>
+              <a class="profile-item" href="/profile.html#preferences">Preferences</a>
+              <a class="profile-item" href="/profile.html#security">Security</a>
+              <a class="profile-item" href="/profile.html#sessions">Sessions</a>
+              <button id="profile-logout-btn" class="profile-item profile-danger" type="button">Sign out</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main class="page-content">
+        <section id="geodata-panel" class="panel hidden">
+          <div class="geodata-layout">
+            <section class="geodata-map-panel">
+              <div class="map-canvas-wrap">
+                <div id="geodata-map" class="map-canvas" aria-label="Interactive waypoint map"></div>
+                <div id="geodata-map-empty" class="map-empty hidden">No waypoints yet. Add one from the list panel.</div>
+              </div>
+            </section>
+
+            <section class="geodata-list-panel">
+              <div class="sample-toolbar geodata-list-toolbar">
+                <button id="waypoints-back-btn" class="btn ghost hidden" type="button" aria-label="Back to waypoint list">
+                  ← Back
+                </button>
+                <select id="waypoints-team-filter" class="geodata-toolbar-select" aria-label="Filter by team"></select>
+                <div class="search-field">
+                  <span class="search-field-icon" aria-hidden="true">⌕</span>
+                  <input id="waypoints-query" placeholder="Search in all columns" />
+                </div>
+                <button id="export-geodata-btn" class="btn ghost" type="button">Export CSV</button>
+                <button id="add-waypoint-btn" class="btn" type="button">+ Add Waypoint</button>
+              </div>
+              <div id="geodata-list-context" class="geodata-list-context muted"></div>
+
+              <div class="table-wrap geodata-table-wrap">
+                <table id="geodata-table" class="data-table">
+                  <thead id="geodata-table-head"></thead>
+                  <tbody id="waypoints-list"></tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <section id="geodata-unavailable" class="panel hidden">
+          <h2>GeoData Is Available In Mosquito Mode</h2>
+          <p class="muted">Switch the source mode to <strong>Mosquitoes</strong> to access the map section.</p>
+        </section>
+      </main>
+
+      <p id="status" class="status"></p>
+    </div>
+
+    <div id="waypoint-modal" class="modal">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="waypoint-modal-title">Add Waypoint</h3>
+          <button id="waypoint-modal-close" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+
+        <form id="waypoint-form" class="form-grid">
+          <div class="grid-2">
+            <label>
+              Name
+              <input name="name" required />
+            </label>
+            <label>
+              Team
+              <select id="waypoint-team-id" name="teamId" required></select>
+            </label>
+          </div>
+
+          <label>
+            Description
+            <textarea name="description"></textarea>
+          </label>
+
+          <div class="grid-2">
+            <label>
+              Latitude
+              <input name="latitude" type="number" step="0.000001" min="-90" max="90" required />
+            </label>
+            <label>
+              Longitude
+              <input name="longitude" type="number" step="0.000001" min="-180" max="180" required />
+            </label>
+          </div>
+
+          <label>
+            Status
+            <select name="status">
+              <option value="ACTIVE">ACTIVE</option>
+              <option value="INACTIVE">INACTIVE</option>
+              <option value="ARCHIVED">ARCHIVED</option>
+            </select>
+          </label>
+
+          <div class="actions-row">
+            <button id="waypoint-modal-delete" type="button" class="btn ghost danger hidden">Delete Waypoint</button>
+            <button id="waypoint-modal-cancel" type="button" class="btn ghost">Cancel</button>
+            <button id="waypoint-submit-btn" type="submit" class="btn">Save Waypoint</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script type="module" src="/js/geodata.js"></script>
+  </body>
+</html>

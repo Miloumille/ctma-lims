@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CTMA LIMS | Experiments</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <a class="brand" href="/dashboard.html" aria-label="CTMA LIMS">
+            <img class="brand-logo" src="/assets/brand/ctma-logo.png" alt="CTMA LIMS" />
+          </a>
+          <div class="mode-inline">
+            <select id="global-mode-select" aria-label="Source mode"></select>
+          </div>
+          <nav id="top-nav" class="top-nav"></nav>
+        </div>
+
+        <div class="topbar-right">
+          <div class="profile-wrap">
+            <button id="profile-menu-btn" class="profile-btn" type="button" aria-haspopup="true" aria-expanded="false">
+              <span id="profile-avatar" class="profile-avatar">U</span>
+              <span id="user-meta" class="profile-meta"></span>
+              <span class="profile-caret">▾</span>
+            </button>
+            <div id="profile-menu" class="profile-menu hidden">
+              <a class="profile-item" href="/profile.html#account">My Account</a>
+              <a class="profile-item" href="/profile.html#preferences">Preferences</a>
+              <a class="profile-item" href="/profile.html#security">Security</a>
+              <a class="profile-item" href="/profile.html#sessions">Sessions</a>
+              <button id="profile-logout-btn" class="profile-item profile-danger" type="button">Sign out</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main class="page-content">
+        <section class="panel">
+          <div class="tab-row experiments-tabs">
+            <button id="tab-experiments" class="tab active" type="button">Experiments</button>
+            <button id="tab-templates" class="tab" type="button">Templates</button>
+          </div>
+        </section>
+
+        <section id="experiments-view" class="panel">
+          <div class="sample-toolbar">
+            <div class="sample-actions">
+              <div class="search-field">
+                <span class="search-field-icon" aria-hidden="true">⌕</span>
+                <input id="experiments-query" placeholder="Search in all columns" />
+              </div>
+            </div>
+            <div class="actions-row">
+              <button id="export-experiments-btn" class="btn ghost" type="button">Export CSV</button>
+              <button id="add-experiment-btn" class="btn" type="button">+ Add Experiment</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Team</th>
+                  <th>Template</th>
+                  <th>Status</th>
+                  <th>Updated</th>
+                  <th data-nosort="1">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="experiments-list"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="templates-view" class="panel hidden">
+          <div class="sample-toolbar">
+            <div class="sample-actions">
+              <div class="search-field">
+                <span class="search-field-icon" aria-hidden="true">⌕</span>
+                <input id="templates-query" placeholder="Search in all columns" />
+              </div>
+            </div>
+            <div class="actions-row">
+              <button id="export-templates-btn" class="btn ghost" type="button">Export CSV</button>
+              <button id="add-template-btn" class="btn" type="button">+ Add Template</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Description</th>
+                  <th>Metrics</th>
+                  <th>Updated</th>
+                  <th data-nosort="1">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="templates-list"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+
+      <p id="status" class="status"></p>
+    </div>
+
+    <div id="experiment-modal" class="modal">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="experiment-modal-title">Create Experiment</h3>
+          <button id="experiment-modal-close" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+
+        <form id="experiment-form" class="form-grid">
+          <div class="grid-2">
+            <label>
+              Experiment name
+              <input name="name" data-meta-field="1" required />
+            </label>
+            <label>
+              Team
+              <select id="experiment-team-id" name="teamId" data-meta-field="1"></select>
+            </label>
+          </div>
+
+          <div class="grid-2">
+            <label>
+              Template (optional)
+              <select id="experiment-template-id" name="templateId" data-meta-field="1"></select>
+            </label>
+            <label>
+              Status
+              <select name="status" data-meta-field="1">
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="ARCHIVED">ARCHIVED</option>
+              </select>
+            </label>
+          </div>
+
+          <label>
+            Protocol notes
+            <textarea name="protocol" data-meta-field="1"></textarea>
+          </label>
+
+          <section id="experiment-results-section" class="grant-box hidden">
+            <div class="sample-toolbar">
+              <h4>Sample Assignments & Results</h4>
+              <p id="experiment-results-hint" class="muted"></p>
+            </div>
+
+            <div id="experiment-assignment-controls" class="grid-2 align-end">
+              <label>
+                Link sample
+                <select id="experiment-assignment-sample"></select>
+              </label>
+              <div class="assignment-actions-row">
+                <button id="experiment-assign-btn" type="button" class="btn small">+ Link Sample</button>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Sample</th>
+                    <th>Source</th>
+                    <th>Results</th>
+                  </tr>
+                </thead>
+                <tbody id="experiment-assignments-list"></tbody>
+              </table>
+            </div>
+
+            <section id="result-composer" class="grant-box hidden">
+              <h4 id="result-composer-title">Record Result</h4>
+              <p id="result-form-hint" class="muted"></p>
+              <div id="result-metric-inputs" class="form-grid compact"></div>
+
+              <div class="actions-row">
+                <button id="result-save-btn" type="button" class="btn small">Save Results</button>
+              </div>
+            </section>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Metric</th>
+                    <th>Value</th>
+                    <th>Unit</th>
+                    <th>Recorded by</th>
+                    <th>Recorded at</th>
+                  </tr>
+                </thead>
+                <tbody id="experiment-results-list"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <div class="actions-row">
+            <button id="experiment-modal-cancel" type="button" class="btn ghost">Cancel</button>
+            <button id="experiment-submit-btn" type="submit" class="btn">Save Experiment</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="template-modal" class="modal">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="template-modal-title">Create Template</h3>
+          <button id="template-modal-close" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+
+        <form id="template-form" class="form-grid">
+          <div class="grid-2">
+            <label>
+              Template name
+              <input name="name" required />
+            </label>
+            <label>
+              Source mode
+              <select id="template-source-type" name="sourceTypeCode"></select>
+            </label>
+          </div>
+
+          <label>
+            Description
+            <textarea name="description"></textarea>
+          </label>
+
+          <section class="grant-box">
+            <div class="sample-toolbar">
+              <h4>Template Metrics</h4>
+              <button id="add-template-metric-btn" type="button" class="btn small">+ Add Metric</button>
+            </div>
+            <div id="template-metrics" class="form-grid compact"></div>
+          </section>
+
+          <div class="actions-row">
+            <button id="template-modal-cancel" type="button" class="btn ghost">Cancel</button>
+            <button id="template-submit-btn" type="submit" class="btn">Save Template</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script type="module" src="/js/experiments.js"></script>
+  </body>
+</html>

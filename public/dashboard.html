@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CTMA LIMS | Dashboard</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <a class="brand" href="/dashboard.html" aria-label="CTMA LIMS">
+            <img class="brand-logo" src="/assets/brand/ctma-logo.png" alt="CTMA LIMS" />
+          </a>
+          <div class="mode-inline">
+            <select id="global-mode-select" aria-label="Source mode"></select>
+          </div>
+          <nav id="top-nav" class="top-nav"></nav>
+        </div>
+
+        <div class="topbar-right">
+          <div class="profile-wrap">
+            <button id="profile-menu-btn" class="profile-btn" type="button" aria-haspopup="true" aria-expanded="false">
+              <span id="profile-avatar" class="profile-avatar">U</span>
+              <span id="user-meta" class="profile-meta"></span>
+              <span class="profile-caret">▾</span>
+            </button>
+            <div id="profile-menu" class="profile-menu hidden">
+              <a class="profile-item" href="/profile.html#account">My Account</a>
+              <a class="profile-item" href="/profile.html#preferences">Preferences</a>
+              <a class="profile-item" href="/profile.html#security">Security</a>
+              <a class="profile-item" href="/profile.html#sessions">Sessions</a>
+              <button id="profile-logout-btn" class="profile-item profile-danger" type="button">Sign out</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main class="page-content">
+        <div class="page-head">
+          <h1 id="page-title"></h1>
+          <span id="mode-badge" class="badge"></span>
+        </div>
+
+        <section class="panel dashboard-controls-panel">
+          <div class="dashboard-controls">
+            <label class="dashboard-filter">
+              Team filter
+              <select id="dashboard-team-filter" aria-label="Filter dashboard by team"></select>
+            </label>
+          </div>
+        </section>
+
+        <section class="kpi-grid">
+          <article class="kpi-card">
+            <p>Sources</p>
+            <h3 id="kpi-sources">-</h3>
+          </article>
+          <article class="kpi-card">
+            <p>Samples</p>
+            <h3 id="kpi-samples">-</h3>
+          </article>
+          <article class="kpi-card">
+            <p>Experiments</p>
+            <h3 id="kpi-experiments">-</h3>
+          </article>
+          <article class="kpi-card">
+            <p>Results</p>
+            <h3 id="kpi-results">-</h3>
+          </article>
+        </section>
+
+        <section class="chart-grid">
+          <article class="panel chart-card">
+            <div class="chart-card-head">
+              <h2>Sources</h2>
+              <span id="chart-summary-sources" class="muted">Last 30 days</span>
+            </div>
+            <div id="chart-sources" class="chart-surface"></div>
+          </article>
+          <article class="panel chart-card">
+            <div class="chart-card-head">
+              <h2>Samples</h2>
+              <span id="chart-summary-samples" class="muted">Last 30 days</span>
+            </div>
+            <div id="chart-samples" class="chart-surface"></div>
+          </article>
+          <article class="panel chart-card">
+            <div class="chart-card-head">
+              <h2>Experiments</h2>
+              <span id="chart-summary-experiments" class="muted">Last 30 days</span>
+            </div>
+            <div id="chart-experiments" class="chart-surface"></div>
+          </article>
+          <article class="panel chart-card">
+            <div class="chart-card-head">
+              <h2>Results</h2>
+              <span id="chart-summary-results" class="muted">Last 30 days</span>
+            </div>
+            <div id="chart-results" class="chart-surface"></div>
+          </article>
+        </section>
+
+        <section class="panel">
+          <h2>Recent Sources In Mode</h2>
+          <ul id="source-list" class="list"></ul>
+        </section>
+      </main>
+
+      <p id="status" class="status"></p>
+    </div>
+
+    <script type="module" src="/js/dashboard.js"></script>
+  </body>
+</html>

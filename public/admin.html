@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CTMA LIMS | Admin</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <a class="brand" href="/dashboard.html" aria-label="CTMA LIMS">
+            <img class="brand-logo" src="/assets/brand/ctma-logo.png" alt="CTMA LIMS" />
+          </a>
+          <div class="mode-inline">
+            <select id="global-mode-select" aria-label="Source mode"></select>
+          </div>
+          <nav id="top-nav" class="top-nav"></nav>
+        </div>
+
+        <div class="topbar-right">
+          <div class="profile-wrap">
+            <button id="profile-menu-btn" class="profile-btn" type="button" aria-haspopup="true" aria-expanded="false">
+              <span id="profile-avatar" class="profile-avatar">U</span>
+              <span id="user-meta" class="profile-meta"></span>
+              <span class="profile-caret">▾</span>
+            </button>
+            <div id="profile-menu" class="profile-menu hidden">
+              <a class="profile-item" href="/profile.html#account">My Account</a>
+              <a class="profile-item" href="/profile.html#preferences">Preferences</a>
+              <a class="profile-item" href="/profile.html#security">Security</a>
+              <a class="profile-item" href="/profile.html#sessions">Sessions</a>
+              <button id="profile-logout-btn" class="profile-item profile-danger" type="button">Sign out</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main class="page-content">
+        <section class="panel">
+          <div class="sample-toolbar">
+            <div>
+              <h1 id="page-title"></h1>
+              <p class="muted">Approve, review, and edit all accounts.</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <h2>Pending Account Approvals</h2>
+          <div id="pending-users" class="approval-list"></div>
+        </section>
+
+        <section class="panel">
+          <div class="sample-toolbar">
+            <div>
+              <h2>Accounts</h2>
+            </div>
+            <div class="sample-actions">
+              <div class="search-field">
+                <span class="search-field-icon" aria-hidden="true">⌕</span>
+                <input id="admin-users-query" placeholder="Search accounts in all columns" />
+              </div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Username</th>
+                  <th>Name</th>
+                  <th>Role</th>
+                  <th>Status</th>
+                  <th>Teams</th>
+                  <th>Created</th>
+                  <th data-nosort="1">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="admin-users-list"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="admin-user-detail-panel" class="panel hidden">
+          <div class="sample-toolbar">
+            <div>
+              <h2 id="admin-user-detail-title">Account Details</h2>
+              <p id="admin-user-detail-meta" class="muted"></p>
+            </div>
+          </div>
+
+          <form id="admin-user-form" class="form-grid compact">
+            <div class="grid-2">
+              <label>
+                Username
+                <input name="username" required />
+              </label>
+              <label>
+                Full name
+                <input name="fullName" required />
+              </label>
+            </div>
+
+            <div class="grid-2">
+              <label>
+                Email
+                <input name="email" type="email" />
+              </label>
+              <label>
+                New password
+                <input name="newPassword" type="password" placeholder="Leave empty to keep current password" />
+              </label>
+            </div>
+
+            <div class="grid-2">
+              <label>
+                Role
+                <select name="role">
+                  <option value="TECHNICIAN">Technician</option>
+                  <option value="SCIENTIST">Scientist</option>
+                  <option value="MANAGER">Manager</option>
+                  <option value="ADMIN">Admin</option>
+                </select>
+              </label>
+              <label>
+                Status
+                <select name="status">
+                  <option value="PENDING">Pending</option>
+                  <option value="ACTIVE">Active</option>
+                  <option value="REJECTED">Rejected</option>
+                </select>
+              </label>
+            </div>
+
+            <section class="grant-box">
+              <h3>Team Memberships</h3>
+              <div id="admin-user-teams" class="admin-team-grid"></div>
+            </section>
+
+            <div class="actions-row">
+              <button id="admin-user-save-btn" class="btn" type="submit">Save Account</button>
+            </div>
+          </form>
+        </section>
+      </main>
+
+      <p id="status" class="status"></p>
+    </div>
+
+    <script type="module" src="/js/admin.js"></script>
+  </body>
+</html>

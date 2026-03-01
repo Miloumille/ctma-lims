@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CTMA LIMS | Sources</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <a class="brand" href="/dashboard.html" aria-label="CTMA LIMS">
+            <img class="brand-logo" src="/assets/brand/ctma-logo.png" alt="CTMA LIMS" />
+          </a>
+          <div class="mode-inline">
+            <select id="global-mode-select" aria-label="Source mode"></select>
+          </div>
+          <nav id="top-nav" class="top-nav"></nav>
+        </div>
+
+        <div class="topbar-right">
+          <div class="profile-wrap">
+            <button id="profile-menu-btn" class="profile-btn" type="button" aria-haspopup="true" aria-expanded="false">
+              <span id="profile-avatar" class="profile-avatar">U</span>
+              <span id="user-meta" class="profile-meta"></span>
+              <span class="profile-caret">▾</span>
+            </button>
+            <div id="profile-menu" class="profile-menu hidden">
+              <a class="profile-item" href="/profile.html#account">My Account</a>
+              <a class="profile-item" href="/profile.html#preferences">Preferences</a>
+              <a class="profile-item" href="/profile.html#security">Security</a>
+              <a class="profile-item" href="/profile.html#sessions">Sessions</a>
+              <button id="profile-logout-btn" class="profile-item profile-danger" type="button">Sign out</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main class="page-content">
+        <section class="panel">
+          <div class="sample-toolbar">
+            <div class="sample-actions">
+              <div class="search-field">
+                <span class="search-field-icon" aria-hidden="true">⌕</span>
+                <input id="sources-query" placeholder="Search in all columns" />
+              </div>
+            </div>
+            <div class="actions-row">
+              <button id="export-sources-btn" class="btn ghost" type="button">Export CSV</button>
+              <button id="add-source-btn" class="btn">+ Add Source</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table id="sources-data-table" class="data-table">
+              <thead id="sources-table-head"></thead>
+              <tbody id="sources-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+
+      <p id="status" class="status"></p>
+    </div>
+
+    <div id="source-modal" class="modal">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="source-modal-title">Create Source</h3>
+          <button id="source-modal-close" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+
+        <form id="source-form" class="form-grid">
+          <div class="grid-2">
+            <label>
+              Source type
+              <select id="source-type-select" name="sourceTypeCode"></select>
+            </label>
+            <label>
+              Confidential ID (optional)
+              <input name="confidentialId" placeholder="Auto if empty" />
+            </label>
+          </div>
+
+          <div class="grid-2">
+            <label>
+              Source title
+              <input name="title" required />
+            </label>
+          </div>
+
+          <label>
+            Description
+            <textarea name="description"></textarea>
+          </label>
+
+          <section id="source-waypoint-section" class="grant-box hidden">
+            <h4>Waypoint Link (Mosquito Mode)</h4>
+            <label>
+              Linked waypoint (optional)
+              <select id="source-waypoint-select" name="waypointId"></select>
+            </label>
+          </section>
+
+          <section id="source-experiments-section" class="grant-box hidden">
+            <h4>Experiments Linked To This Source</h4>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Experiment</th>
+                    <th>Team</th>
+                    <th>Template</th>
+                    <th>Status</th>
+                    <th>Assignments</th>
+                    <th>Updated</th>
+                  </tr>
+                </thead>
+                <tbody id="source-experiments-list"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="grant-box">
+            <h4>Mode-specific Public Fields</h4>
+            <div id="source-public-fields" class="form-grid"></div>
+          </section>
+
+          <section id="source-team-grants-section" class="grant-box">
+            <h4>Team access grants</h4>
+            <div id="source-team-grants"></div>
+          </section>
+
+          <section id="source-role-access-section" class="grant-box hidden">
+            <h4>Role access filter</h4>
+            <div id="source-role-access" class="role-access-grid"></div>
+          </section>
+
+          <section id="source-member-access-section" class="grant-box">
+            <h4>People with access</h4>
+            <div id="source-member-access"></div>
+          </section>
+
+          <div class="actions-row">
+            <button id="source-modal-cancel" type="button" class="btn ghost">Cancel</button>
+            <button id="source-submit-btn" type="submit" class="btn">Create source</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="taxonomy-modal" class="modal">
+      <div class="modal-card taxonomy-modal-card">
+        <div class="modal-head">
+          <h3>Mosquito Taxonomy</h3>
+          <button id="taxonomy-modal-close" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+
+        <div class="taxonomy-layout">
+          <section class="grant-box">
+            <h4>Species</h4>
+            <div class="taxonomy-editor">
+              <input id="taxonomy-species-input" type="text" placeholder="Add or rename species" />
+              <button id="taxonomy-species-submit" class="btn" type="button">Add Species</button>
+            </div>
+            <div id="taxonomy-species-list" class="taxonomy-list"></div>
+          </section>
+
+          <section class="grant-box">
+            <h4 id="taxonomy-subspecies-label">Subspecies</h4>
+            <div class="taxonomy-editor">
+              <input id="taxonomy-subspecies-input" type="text" placeholder="Add or rename subspecies" />
+              <button id="taxonomy-subspecies-submit" class="btn" type="button">Add Subspecies</button>
+            </div>
+            <div id="taxonomy-subspecies-list" class="taxonomy-list"></div>
+          </section>
+        </div>
+
+        <div class="actions-row">
+          <button id="taxonomy-modal-cancel" type="button" class="btn ghost">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/js/sources.js"></script>
+  </body>
+</html>
