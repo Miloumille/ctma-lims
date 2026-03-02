@@ -1,7 +1,10 @@
 import { api, logout } from "./api.js";
+import { isAdmin } from "./permissions.js";
 import { sourceTypeIconBadgeHtml } from "./source-icons.js";
 
 const MODE_KEY = "lims_mode";
+const SOURCE_TYPES_CACHE_KEY = "lims_source_types_cache_v1";
+let sourceTypesPromise = null;
 
 const NAV_LINKS = [
   { href: "/sources.html", key: "sources", label: "Sources", side: "left" },
@@ -24,6 +27,39 @@ export function getActiveMode() {
   return getStoredMode();
 }
 
+function readCachedSourceTypes() {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(SOURCE_TYPES_CACHE_KEY) || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedSourceTypes(sourceTypes) {
+  sessionStorage.setItem(SOURCE_TYPES_CACHE_KEY, JSON.stringify(Array.isArray(sourceTypes) ? sourceTypes : []));
+}
+
+async function getSourceTypesFromApi() {
+  if (!sourceTypesPromise) {
+    sourceTypesPromise = api("/api/source-types", { method: "GET" })
+      .then((payload) => {
+        const sourceTypes = payload.sourceTypes || [];
+        writeCachedSourceTypes(sourceTypes);
+        return sourceTypes;
+      })
+      .finally(() => {
+        sourceTypesPromise = null;
+      });
+  }
+
+  return sourceTypesPromise;
+}
+
+async function refreshSourceTypes() {
+  return getSourceTypesFromApi();
+}
+
 export async function requireAuth() {
   try {
     const payload = await api("/api/auth/me", { method: "GET" });
@@ -36,7 +72,7 @@ export async function requireAuth() {
 
 function navHtml(activeKey, role, mode, side = "left") {
   return NAV_LINKS.filter((link) => {
-    if (link.key === "admin" && role !== "ADMIN") {
+    if (link.key === "admin" && role && !isAdmin({ role })) {
       return false;
     }
 
@@ -97,12 +133,54 @@ export async function wireShell({ activeKey, user, pageTitle, onModeChange }) {
     profileAvatar.textContent = initialsFromName(user.fullName);
   }
 
-  if (navLeft) {
-    navLeft.innerHTML = navHtml(activeKey, user.role, getStoredMode(), "left");
-  }
-  if (navRight) {
-    navRight.innerHTML = navHtml(activeKey, user.role, getStoredMode(), "right");
-  }
+  const renderNavigation = (activeMode) => {
+    if (navLeft) {
+      navLeft.innerHTML = navHtml(activeKey, user.role, activeMode, "left");
+    }
+    if (navRight) {
+      navRight.innerHTML = navHtml(activeKey, user.role, activeMode, "right");
+    }
+  };
+
+  const renderModeSelect = (activeMode, sourceTypes) => {
+    if (!modeSelect) {
+      return;
+    }
+
+    const modeInline = modeSelect.closest(".mode-inline");
+    let modeIcon = document.getElementById("global-mode-icon");
+    if (!modeIcon && modeInline) {
+      modeIcon = document.createElement("span");
+      modeIcon.id = "global-mode-icon";
+      modeIcon.className = "mode-icon-badge";
+      modeInline.prepend(modeIcon);
+    }
+
+    const setModeIcon = (modeCode) => {
+      if (!modeIcon) {
+        return;
+      }
+      const type = sourceTypes.find((item) => item.code === modeCode);
+      modeIcon.innerHTML = sourceTypeIconBadgeHtml(modeCode, "", 20);
+      modeIcon.title = type?.name || modeCode;
+      modeIcon.setAttribute("aria-label", type?.name || modeCode);
+    };
+
+    modeSelect.innerHTML = sourceTypes
+      .map((type) => `<option value="${type.code}">${type.name}</option>`)
+      .join("");
+    modeSelect.value = activeMode;
+    setModeIcon(activeMode);
+
+    modeSelect.onchange = () => {
+      setActiveMode(modeSelect.value);
+      renderNavigation(modeSelect.value);
+      setModeIcon(modeSelect.value);
+      if (typeof onModeChange === "function") {
+        onModeChange(modeSelect.value, sourceTypes);
+      }
+    };
+  };
 
   if (profileMenuBtn && profileMenu) {
     const closeProfileMenu = () => profileMenu.classList.add("hidden");
@@ -130,65 +208,20 @@ export async function wireShell({ activeKey, user, pageTitle, onModeChange }) {
     });
   }
 
-  const sourceTypesPayload = await api("/api/source-types", { method: "GET" });
-  const sourceTypes = sourceTypesPayload.sourceTypes;
+  const cachedSourceTypes = readCachedSourceTypes();
+  let sourceTypes = cachedSourceTypes.length ? cachedSourceTypes : await refreshSourceTypes();
 
-  if (modeSelect) {
-    const modeInline = modeSelect.closest(".mode-inline");
-    let modeIcon = document.getElementById("global-mode-icon");
-    if (!modeIcon && modeInline) {
-      modeIcon = document.createElement("span");
-      modeIcon.id = "global-mode-icon";
-      modeIcon.className = "mode-icon-badge";
-      modeInline.prepend(modeIcon);
-    }
+  let activeMode = getStoredMode();
+  if (!sourceTypes.some((type) => type.code === activeMode)) {
+    activeMode = sourceTypes[0]?.code || "PATIENT";
+    setActiveMode(activeMode);
+  }
 
-    const setModeIcon = (modeCode) => {
-      if (!modeIcon) {
-        return;
-      }
-      const type = sourceTypes.find((item) => item.code === modeCode);
-      modeIcon.innerHTML = sourceTypeIconBadgeHtml(modeCode, "", 20);
-      modeIcon.title = type?.name || modeCode;
-      modeIcon.setAttribute("aria-label", type?.name || modeCode);
-    };
+  renderNavigation(activeMode);
+  renderModeSelect(activeMode, sourceTypes);
 
-    modeSelect.innerHTML = sourceTypes
-      .map((type) => `<option value="${type.code}">${type.name}</option>`)
-      .join("");
-
-    let activeMode = getStoredMode();
-    if (!sourceTypes.some((type) => type.code === activeMode)) {
-      activeMode = sourceTypes[0]?.code || "PATIENT";
-      setActiveMode(activeMode);
-    }
-
-    modeSelect.value = activeMode;
-    setModeIcon(activeMode);
-
-    if (navLeft) {
-      navLeft.innerHTML = navHtml(activeKey, user.role, activeMode, "left");
-    }
-    if (navRight) {
-      navRight.innerHTML = navHtml(activeKey, user.role, activeMode, "right");
-    }
-    if (typeof onModeChange === "function") {
-      onModeChange(activeMode, sourceTypes);
-    }
-
-    modeSelect.addEventListener("change", () => {
-      setActiveMode(modeSelect.value);
-      setModeIcon(modeSelect.value);
-      if (navLeft) {
-        navLeft.innerHTML = navHtml(activeKey, user.role, modeSelect.value, "left");
-      }
-      if (navRight) {
-        navRight.innerHTML = navHtml(activeKey, user.role, modeSelect.value, "right");
-      }
-      if (typeof onModeChange === "function") {
-        onModeChange(modeSelect.value, sourceTypes);
-      }
-    });
+  if (typeof onModeChange === "function") {
+    await onModeChange(activeMode, sourceTypes);
   }
 }
 

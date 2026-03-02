@@ -37,6 +37,23 @@ export async function parseJsonBody(req) {
   }
 }
 
+export async function parseRawBody(req, options = {}) {
+  const maxBytes = Number(options.maxBytes || 0);
+  const chunks = [];
+  let totalBytes = 0;
+
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buffer.length;
+    if (maxBytes > 0 && totalBytes > maxBytes) {
+      throw new Error("Payload too large");
+    }
+    chunks.push(buffer);
+  }
+
+  return Buffer.concat(chunks);
+}
+
 export function nowIso() {
   return new Date().toISOString();
 }

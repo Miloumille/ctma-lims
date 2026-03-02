@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import { canManageExperiments, canRecordResults, isAdmin } from "./permissions.js";
 import { requireAuth, showStatus, wireShell } from "./shell.js";
 import { createDataTableController } from "./table-tools.js";
 import { exportVisibleTableToCsv } from "./table-export.js";
@@ -78,14 +79,6 @@ function escapeHtml(value) {
     .replaceAll("'", "&#039;");
 }
 
-function canManageExperiments() {
-  return ["ADMIN", "MANAGER", "SCIENTIST"].includes(state.user?.role);
-}
-
-function canRecordResults() {
-  return ["ADMIN", "MANAGER", "SCIENTIST", "TECHNICIAN"].includes(state.user?.role);
-}
-
 function buildSourceHref(sourceId, sourceTypeCode = state.mode) {
   const query = new URLSearchParams({
     sourceId: String(sourceId),
@@ -115,7 +108,7 @@ function setView(viewName) {
 }
 
 function applyPermissionUi() {
-  const canManage = canManageExperiments();
+  const canManage = canManageExperiments(state.user);
   els.addExperimentBtn.classList.toggle("hidden", !canManage);
   els.addTemplateBtn.classList.toggle("hidden", !canManage);
 }
@@ -165,7 +158,7 @@ function renderTemplateRows() {
         <td>${new Date(template.updatedAt).toLocaleString()}</td>
         <td>
           ${
-            canManageExperiments()
+            canManageExperiments(state.user)
               ? `
             <button class="btn tiny" type="button" data-edit-template="${template.id}">Edit</button>
             <button class="btn tiny ghost" type="button" data-delete-template="${template.id}">Delete</button>`
@@ -343,7 +336,7 @@ function availableSamplesForActiveExperiment() {
     if (sample.sourceTypeCode !== state.mode) {
       return false;
     }
-    if (state.user.role === "ADMIN") {
+    if (isAdmin(state.user)) {
       return true;
     }
     return sample.teamId === state.activeExperiment.teamId;
@@ -447,9 +440,9 @@ function renderResultsSection() {
   els.experimentResultsHint.textContent = hasLinkedSample
     ? "One sample is linked. Enter results below."
     : "Link one sample to this experiment.";
-  els.experimentAssignmentControls.classList.toggle("hidden", !canRecordResults() || hasLinkedSample);
+  els.experimentAssignmentControls.classList.toggle("hidden", !canRecordResults(state.user) || hasLinkedSample);
   const metricCount = currentTemplateMetrics().length;
-  els.resultSaveBtn.disabled = !canRecordResults() || metricCount === 0;
+  els.resultSaveBtn.disabled = !canRecordResults(state.user) || metricCount === 0;
 
   renderAssignmentOptions();
   renderAssignmentRows();
@@ -457,7 +450,7 @@ function renderResultsSection() {
   renderAssignmentResults();
 
   const activeAssignment = state.experimentAssignments.find((assignment) => assignment.id === state.activeAssignmentId) || null;
-  const showComposer = Boolean(activeAssignment && canRecordResults());
+  const showComposer = Boolean(activeAssignment && canRecordResults(state.user));
   els.resultComposer.classList.toggle("hidden", !showComposer);
   if (showComposer) {
     els.resultComposerTitle.textContent = `Record Result For ${activeAssignment.sample.code} • ${activeAssignment.sample.sourceConfidentialId}`;
@@ -512,7 +505,7 @@ function setExperimentModalReadOnly(readOnly) {
 }
 
 async function openExperimentModal(experiment = null) {
-  if (!experiment && !canManageExperiments()) {
+  if (!experiment && !canManageExperiments(state.user)) {
     showStatus("You do not have permission to create experiments", true);
     return;
   }
@@ -522,7 +515,7 @@ async function openExperimentModal(experiment = null) {
     return;
   }
 
-  const readOnly = Boolean(experiment && !canManageExperiments());
+  const readOnly = Boolean(experiment && !canManageExperiments(state.user));
 
   state.editingExperimentId = experiment?.id || null;
   state.activeExperiment = experiment ? { ...experiment } : null;
@@ -649,7 +642,7 @@ async function refreshData() {
   state.teams = teamsPayload.teams || [];
   state.samples = samplesPayload.samples || [];
 
-  if (state.user.role === "ADMIN") {
+  if (isAdmin(state.user)) {
     state.formTeams = state.teams;
   } else {
     state.formTeams = (mePayload.teams || []).map((team) => ({ id: team.id, name: team.name }));
@@ -698,7 +691,7 @@ function wireEvents() {
       return;
     }
 
-    if (!canManageExperiments()) {
+    if (!canManageExperiments(state.user)) {
       showStatus("You do not have permission to edit experiments", true);
       return;
     }
@@ -746,7 +739,7 @@ function wireEvents() {
       return;
     }
 
-    if (!canRecordResults()) {
+    if (!canRecordResults(state.user)) {
       showStatus("You do not have permission to link samples", true);
       return;
     }
@@ -774,7 +767,7 @@ function wireEvents() {
   });
 
   els.resultSaveBtn.addEventListener("click", async () => {
-    if (!canRecordResults()) {
+    if (!canRecordResults(state.user)) {
       showStatus("You do not have permission to record results", true);
       return;
     }
@@ -850,7 +843,7 @@ function wireEvents() {
 
   els.templateForm.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!canManageExperiments()) {
+    if (!canManageExperiments(state.user)) {
       showStatus("You do not have permission to edit templates", true);
       return;
     }

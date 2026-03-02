@@ -5,8 +5,11 @@ import { fileURLToPath } from "node:url";
 import { generateApiToken, generateSessionToken, hashPassword, sha256, verifyPassword } from "./auth.js";
 import { db, exec, getAll, getOne, logAudit, withTransaction } from "./db.js";
 import {
+  ADMIN_ONLY_ROLES,
+  EXPERIMENT_EDITOR_ROLES,
+  LAB_OPERATOR_ROLES,
   ROLES,
-  SOURCE_ACCESS_FILTER_ROLES,
+  SOURCE_MANAGER_ROLES,
   canUserAccessTeam,
   canUserManageTeam,
   getSourceAccess,
@@ -18,15 +21,23 @@ import {
   normalizeList,
   nowIso,
   parseJsonBody,
+  parseRawBody,
   pickSourceTypeId,
   plusHoursIso,
   sendJson,
   serveStaticFile,
 } from "./utils.js";
+import { createMosquitoTaxonomyDomain } from "./domains/mosquito-taxonomy.js";
+import { createTeamDomain } from "./domains/teams.js";
+import { createMailService } from "./mail.js";
+import { registerAuthAdminRoutes } from "./routes/auth-admin.js";
+import { registerBackupRoutes } from "./routes/backups.js";
+import { registerDashboardRoutes } from "./routes/dashboard.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PUBLIC_DIR = path.join(__dirname, "..", "public");
+const mailService = createMailService();
 
 const PORT = Number(process.env.PORT || 3000);
 const SESSION_HOURS = 12;
@@ -147,6 +158,8 @@ function addRoute(method, routePath, options, handler) {
     keys,
     auth: options?.auth ?? true,
     roles: options?.roles ?? null,
+    bodyType: options?.bodyType || "json",
+    maxBodyBytes: options?.maxBodyBytes || 0,
     handler,
   });
 }
@@ -311,7 +324,7 @@ function validateUsername(username) {
 
 function validateRole(role, allowAdmin = false) {
   const valid = allowAdmin
-    ? [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN]
+    ? LAB_OPERATOR_ROLES
     : [ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN];
 
   if (!valid.includes(role)) {
@@ -611,1037 +624,6 @@ function enforceMosqCollectorPolicy(user, sourceTypeCode, sensitiveData, fallbac
   return basePayload;
 }
 
-function normalizeMosquitoTaxonomyName(rawValue, label) {
-  const name = String(rawValue || "")
-    .trim()
-    .replace(/\s+/g, " ");
-  if (!name) {
-    throw new ApiError(400, `${label} is required`);
-  }
-  if (name.length > 80) {
-    throw new ApiError(400, `${label} must be 80 characters or fewer`);
-  }
-  return name;
-}
-
-function findMosquitoSpeciesByName(name) {
-  return getOne("SELECT * FROM mosquito_species WHERE LOWER(name) = LOWER(?)", name);
-}
-
-function findMosquitoSubspeciesByName(speciesId, name) {
-  return getOne(
-    "SELECT * FROM mosquito_subspecies WHERE species_id = ? AND LOWER(name) = LOWER(?)",
-    speciesId,
-    name
-  );
-}
-
-function listMosquitoTaxonomy() {
-  const speciesRows = getAll(
-    `SELECT id, name, created_at, updated_at
-     FROM mosquito_species
-     ORDER BY LOWER(name) ASC, id ASC`
-  );
-  const subspeciesRows = getAll(
-    `SELECT id, species_id, name, created_at, updated_at
-     FROM mosquito_subspecies
-     ORDER BY species_id ASC, LOWER(name) ASC, id ASC`
-  );
-  const subspeciesBySpecies = new Map();
-  for (const row of subspeciesRows) {
-    if (!subspeciesBySpecies.has(row.species_id)) {
-      subspeciesBySpecies.set(row.species_id, []);
-    }
-    subspeciesBySpecies.get(row.species_id).push({
-      id: row.id,
-      speciesId: row.species_id,
-      name: row.name,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  return speciesRows.map((species) => ({
-    id: species.id,
-    name: species.name,
-    createdAt: species.created_at,
-    updatedAt: species.updated_at,
-    subspecies: subspeciesBySpecies.get(species.id) || [],
-  }));
-}
-
-function getMosquitoSpeciesById(speciesId) {
-  return getOne(
-    `SELECT id, name, created_at, updated_at
-     FROM mosquito_species
-     WHERE id = ?`,
-    speciesId
-  );
-}
-
-function getMosquitoSubspeciesById(subspeciesId) {
-  return getOne(
-    `SELECT id, species_id, name, created_at, updated_at
-     FROM mosquito_subspecies
-     WHERE id = ?`,
-    subspeciesId
-  );
-}
-
-function listMosquitoSourcePayloads() {
-  const rows = getAll(
-    `SELECT spd.payload
-     FROM source_public_data spd
-     JOIN sources s ON s.id = spd.source_id
-     JOIN source_types st ON st.id = s.source_type_id
-     WHERE st.code = 'MOSQ'`
-  );
-  return rows.map((row) => safeJsonParse(row.payload, {}));
-}
-
-function rewriteMosquitoSourcePayloads(rewriter) {
-  const rows = getAll(
-    `SELECT spd.source_id, spd.payload
-     FROM source_public_data spd
-     JOIN sources s ON s.id = spd.source_id
-     JOIN source_types st ON st.id = s.source_type_id
-     WHERE st.code = 'MOSQ'`
-  );
-
-  for (const row of rows) {
-    const payload = safeJsonParse(row.payload, {});
-    const nextPayload = rewriter(payload);
-    if (!nextPayload || JSON.stringify(nextPayload) === JSON.stringify(payload)) {
-      continue;
-    }
-    exec(
-      `UPDATE source_public_data
-       SET payload = ?, updated_at = ?
-       WHERE source_id = ?`,
-      JSON.stringify(nextPayload),
-      nowIso(),
-      row.source_id
-    );
-  }
-}
-
-function countMosquitoSpeciesUsage(speciesName) {
-  const normalized = String(speciesName || "").trim().toLowerCase();
-  if (!normalized) {
-    return 0;
-  }
-  return listMosquitoSourcePayloads().filter(
-    (payload) => String(payload?.species || "").trim().toLowerCase() === normalized
-  ).length;
-}
-
-function countMosquitoSubspeciesUsage(speciesName, subspeciesName) {
-  const normalizedSpecies = String(speciesName || "").trim().toLowerCase();
-  const normalizedSubspecies = String(subspeciesName || "").trim().toLowerCase();
-  if (!normalizedSpecies || !normalizedSubspecies) {
-    return 0;
-  }
-  return listMosquitoSourcePayloads().filter((payload) => {
-    return (
-      String(payload?.species || "").trim().toLowerCase() === normalizedSpecies &&
-      String(payload?.subspecies || "").trim().toLowerCase() === normalizedSubspecies
-    );
-  }).length;
-}
-
-function validateMosquitoPublicData(publicData) {
-  const speciesName = String(publicData?.species || "").trim();
-  const subspeciesName = String(publicData?.subspecies || "").trim();
-
-  if (!speciesName) {
-    throw new ApiError(400, "publicData.species is required for mosquito sources");
-  }
-
-  const species = findMosquitoSpeciesByName(speciesName);
-  if (!species) {
-    throw new ApiError(400, `Unknown mosquito species: ${speciesName}`);
-  }
-
-  if (!subspeciesName) {
-    return {
-      ...publicData,
-      species: species.name,
-      subspecies: "",
-    };
-  }
-
-  const subspecies = findMosquitoSubspeciesByName(species.id, subspeciesName);
-  if (!subspecies) {
-    throw new ApiError(400, `Unknown mosquito subspecies "${subspeciesName}" for species "${species.name}"`);
-  }
-
-  return {
-    ...publicData,
-    species: species.name,
-    subspecies: subspecies.name,
-  };
-}
-
-addRoute("GET", "/api/mosquito-taxonomy", { auth: true }, async () => {
-  return { species: listMosquitoTaxonomy() };
-});
-
-addRoute(
-  "POST",
-  "/api/mosquito-taxonomy/species",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER] },
-  async (ctx) => {
-    assertBodyField(ctx.body, "name");
-    const name = normalizeMosquitoTaxonomyName(ctx.body.name, "species");
-    const existing = findMosquitoSpeciesByName(name);
-    if (existing) {
-      throw new ApiError(409, `Species "${existing.name}" already exists`);
-    }
-
-    const result = exec(
-      `INSERT INTO mosquito_species (name, created_by, updated_by, updated_at)
-       VALUES (?, ?, ?, ?)`,
-      name,
-      ctx.user.id,
-      ctx.user.id,
-      nowIso()
-    );
-    const speciesId = Number(result.lastInsertRowid);
-    logAudit(ctx.user.id, "CREATE_MOSQUITO_SPECIES", "MOSQUITO_SPECIES", speciesId, { name });
-    return { species: getMosquitoSpeciesById(speciesId), taxonomy: listMosquitoTaxonomy() };
-  }
-);
-
-addRoute(
-  "PATCH",
-  "/api/mosquito-taxonomy/species/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER] },
-  async (ctx) => {
-    const speciesId = parseId(ctx.params.id, "speciesId");
-    const existing = getMosquitoSpeciesById(speciesId);
-    if (!existing) {
-      throw new ApiError(404, "Species not found");
-    }
-
-    assertBodyField(ctx.body, "name");
-    const name = normalizeMosquitoTaxonomyName(ctx.body.name, "species");
-    const duplicate = findMosquitoSpeciesByName(name);
-    if (duplicate && Number(duplicate.id) !== speciesId) {
-      throw new ApiError(409, `Species "${duplicate.name}" already exists`);
-    }
-
-    exec(
-      `UPDATE mosquito_species
-       SET name = ?, updated_by = ?, updated_at = ?
-       WHERE id = ?`,
-      name,
-      ctx.user.id,
-      nowIso(),
-      speciesId
-    );
-
-    rewriteMosquitoSourcePayloads((payload) => {
-      if (String(payload?.species || "").trim().toLowerCase() !== String(existing.name).trim().toLowerCase()) {
-        return payload;
-      }
-      return {
-        ...payload,
-        species: name,
-      };
-    });
-
-    logAudit(ctx.user.id, "UPDATE_MOSQUITO_SPECIES", "MOSQUITO_SPECIES", speciesId, {
-      previousName: existing.name,
-      name,
-    });
-    return { species: getMosquitoSpeciesById(speciesId), taxonomy: listMosquitoTaxonomy() };
-  }
-);
-
-addRoute(
-  "DELETE",
-  "/api/mosquito-taxonomy/species/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER] },
-  async (ctx) => {
-    const speciesId = parseId(ctx.params.id, "speciesId");
-    const existing = getMosquitoSpeciesById(speciesId);
-    if (!existing) {
-      throw new ApiError(404, "Species not found");
-    }
-
-    const usageCount = countMosquitoSpeciesUsage(existing.name);
-    if (usageCount > 0) {
-      throw new ApiError(400, `Species "${existing.name}" is used by ${usageCount} mosquito source(s)`);
-    }
-
-    exec("DELETE FROM mosquito_species WHERE id = ?", speciesId);
-    logAudit(ctx.user.id, "DELETE_MOSQUITO_SPECIES", "MOSQUITO_SPECIES", speciesId, { name: existing.name });
-    return { message: "Species deleted", taxonomy: listMosquitoTaxonomy() };
-  }
-);
-
-addRoute(
-  "POST",
-  "/api/mosquito-taxonomy/species/:id/subspecies",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER] },
-  async (ctx) => {
-    const speciesId = parseId(ctx.params.id, "speciesId");
-    const species = getMosquitoSpeciesById(speciesId);
-    if (!species) {
-      throw new ApiError(404, "Species not found");
-    }
-
-    assertBodyField(ctx.body, "name");
-    const name = normalizeMosquitoTaxonomyName(ctx.body.name, "subspecies");
-    const existing = findMosquitoSubspeciesByName(speciesId, name);
-    if (existing) {
-      throw new ApiError(409, `Subspecies "${existing.name}" already exists for "${species.name}"`);
-    }
-
-    const result = exec(
-      `INSERT INTO mosquito_subspecies (species_id, name, created_by, updated_by, updated_at)
-       VALUES (?, ?, ?, ?, ?)`,
-      speciesId,
-      name,
-      ctx.user.id,
-      ctx.user.id,
-      nowIso()
-    );
-    const subspeciesId = Number(result.lastInsertRowid);
-    logAudit(ctx.user.id, "CREATE_MOSQUITO_SUBSPECIES", "MOSQUITO_SUBSPECIES", subspeciesId, {
-      speciesId,
-      speciesName: species.name,
-      name,
-    });
-    return { subspecies: getMosquitoSubspeciesById(subspeciesId), taxonomy: listMosquitoTaxonomy() };
-  }
-);
-
-addRoute(
-  "PATCH",
-  "/api/mosquito-taxonomy/subspecies/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER] },
-  async (ctx) => {
-    const subspeciesId = parseId(ctx.params.id, "subspeciesId");
-    const existing = getMosquitoSubspeciesById(subspeciesId);
-    if (!existing) {
-      throw new ApiError(404, "Subspecies not found");
-    }
-
-    const species = getMosquitoSpeciesById(existing.species_id);
-    if (!species) {
-      throw new ApiError(404, "Species not found");
-    }
-
-    assertBodyField(ctx.body, "name");
-    const name = normalizeMosquitoTaxonomyName(ctx.body.name, "subspecies");
-    const duplicate = findMosquitoSubspeciesByName(existing.species_id, name);
-    if (duplicate && Number(duplicate.id) !== subspeciesId) {
-      throw new ApiError(409, `Subspecies "${duplicate.name}" already exists for "${species.name}"`);
-    }
-
-    exec(
-      `UPDATE mosquito_subspecies
-       SET name = ?, updated_by = ?, updated_at = ?
-       WHERE id = ?`,
-      name,
-      ctx.user.id,
-      nowIso(),
-      subspeciesId
-    );
-
-    rewriteMosquitoSourcePayloads((payload) => {
-      const speciesMatches =
-        String(payload?.species || "").trim().toLowerCase() === String(species.name).trim().toLowerCase();
-      const subspeciesMatches =
-        String(payload?.subspecies || "").trim().toLowerCase() === String(existing.name).trim().toLowerCase();
-      if (!speciesMatches || !subspeciesMatches) {
-        return payload;
-      }
-      return {
-        ...payload,
-        subspecies: name,
-      };
-    });
-
-    logAudit(ctx.user.id, "UPDATE_MOSQUITO_SUBSPECIES", "MOSQUITO_SUBSPECIES", subspeciesId, {
-      speciesId: existing.species_id,
-      previousName: existing.name,
-      name,
-    });
-    return { subspecies: getMosquitoSubspeciesById(subspeciesId), taxonomy: listMosquitoTaxonomy() };
-  }
-);
-
-addRoute(
-  "DELETE",
-  "/api/mosquito-taxonomy/subspecies/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER] },
-  async (ctx) => {
-    const subspeciesId = parseId(ctx.params.id, "subspeciesId");
-    const existing = getMosquitoSubspeciesById(subspeciesId);
-    if (!existing) {
-      throw new ApiError(404, "Subspecies not found");
-    }
-
-    const species = getMosquitoSpeciesById(existing.species_id);
-    if (!species) {
-      throw new ApiError(404, "Species not found");
-    }
-
-    const usageCount = countMosquitoSubspeciesUsage(species.name, existing.name);
-    if (usageCount > 0) {
-      throw new ApiError(
-        400,
-        `Subspecies "${existing.name}" is used by ${usageCount} mosquito source(s)`
-      );
-    }
-
-    exec("DELETE FROM mosquito_subspecies WHERE id = ?", subspeciesId);
-    logAudit(ctx.user.id, "DELETE_MOSQUITO_SUBSPECIES", "MOSQUITO_SUBSPECIES", subspeciesId, {
-      speciesId: existing.species_id,
-      name: existing.name,
-    });
-    return { message: "Subspecies deleted", taxonomy: listMosquitoTaxonomy() };
-  }
-);
-
-addRoute("GET", "/api/health", { auth: false }, async (ctx) => {
-  return {
-    status: "ok",
-    service: "ctma-lims-server",
-    now: new Date().toISOString(),
-  };
-});
-
-addRoute("POST", "/api/auth/register", { auth: false }, async (ctx) => {
-  const body = ctx.body;
-  validateUsername(body.username);
-  validatePassword(body.password);
-  assertBodyField(body, "fullName");
-
-  const existing = getOne("SELECT id FROM users WHERE username = ?", body.username.trim());
-  if (existing) {
-    throw new ApiError(409, "Username already exists");
-  }
-
-  if (body.email) {
-    const existingEmail = getOne("SELECT id FROM users WHERE email = ?", String(body.email).trim());
-    if (existingEmail) {
-      throw new ApiError(409, "Email already exists");
-    }
-  }
-
-  const userRoleRequest = [ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN].includes(body.requestedRole)
-    ? body.requestedRole
-    : ROLES.TECHNICIAN;
-
-  exec(
-    `INSERT INTO users (username, full_name, email, password_hash, role, status)
-     VALUES (?, ?, ?, ?, ?, 'PENDING')`,
-    body.username.trim(),
-    String(body.fullName).trim(),
-    body.email ? String(body.email).trim() : null,
-    hashPassword(body.password),
-    userRoleRequest
-  );
-
-  const created = getOne("SELECT * FROM users WHERE username = ?", body.username.trim());
-  logAudit(null, "REGISTER", "USER", created.id, { requestedRole: userRoleRequest });
-
-  return {
-    message: "Account created. An admin must approve it before login.",
-    user: sanitizeUser(created),
-  };
-});
-
-addRoute("POST", "/api/auth/login", { auth: false }, async (ctx) => {
-  const body = ctx.body;
-  assertBodyField(body, "username");
-  assertBodyField(body, "password");
-
-  const user = getOne("SELECT * FROM users WHERE username = ?", String(body.username).trim());
-  if (!user || !verifyPassword(body.password, user.password_hash)) {
-    throw new ApiError(401, "Invalid username or password");
-  }
-
-  if (user.status === "PENDING") {
-    throw new ApiError(403, "Account pending approval");
-  }
-
-  if (user.status === "REJECTED") {
-    throw new ApiError(403, "Account was rejected by admin");
-  }
-
-  const token = generateSessionToken();
-  exec(
-    `INSERT INTO sessions (token_hash, user_id, expires_at)
-     VALUES (?, ?, ?)`,
-    sha256(token),
-    user.id,
-    plusHoursIso(SESSION_HOURS)
-  );
-
-  logAudit(user.id, "LOGIN", "USER", user.id);
-
-  return {
-    token,
-    user: sanitizeUser(user),
-  };
-});
-
-addRoute("GET", "/api/auth/tokens", { auth: true }, async (ctx) => {
-  const includeRevokedRaw = String(ctx.query.includeRevoked || "").trim().toLowerCase();
-  const includeRevoked = ["1", "true", "yes"].includes(includeRevokedRaw);
-
-  let targetUserId = ctx.user.id;
-  if (ctx.query.userId !== undefined) {
-    if (ctx.user.role !== ROLES.ADMIN) {
-      throw new ApiError(403, "Only ADMIN can query tokens for another user");
-    }
-    const parsedUserId = Number(ctx.query.userId);
-    if (!Number.isInteger(parsedUserId) || parsedUserId < 1) {
-      throw new ApiError(400, "userId must be a positive integer");
-    }
-    targetUserId = parsedUserId;
-  }
-
-  const rows = includeRevoked
-    ? getAll(
-        `SELECT id, token_prefix, user_id, name, expires_at, last_used_at, revoked_at, created_at
-         FROM api_tokens
-         WHERE user_id = ?
-         ORDER BY created_at DESC`,
-        targetUserId
-      )
-    : getAll(
-        `SELECT id, token_prefix, user_id, name, expires_at, last_used_at, revoked_at, created_at
-         FROM api_tokens
-         WHERE user_id = ? AND revoked_at IS NULL
-         ORDER BY created_at DESC`,
-        targetUserId
-      );
-
-  return {
-    tokens: rows.map(sanitizeApiTokenRow),
-  };
-});
-
-addRoute("POST", "/api/auth/tokens", { auth: true }, async (ctx) => {
-  if (ctx.user.authType !== "SESSION") {
-    throw new ApiError(403, "API token creation requires session authentication");
-  }
-
-  assertBodyField(ctx.body, "name");
-  assertBodyField(ctx.body, "currentPassword");
-
-  const user = getOne("SELECT * FROM users WHERE id = ?", ctx.user.id);
-  if (!user || user.status !== "ACTIVE") {
-    throw new ApiError(403, "User account is not active");
-  }
-  if (!verifyPassword(String(ctx.body.currentPassword), user.password_hash)) {
-    throw new ApiError(401, "currentPassword is incorrect");
-  }
-
-  const name = String(ctx.body.name || "").trim();
-  if (name.length < 3 || name.length > 64) {
-    throw new ApiError(400, "name must be between 3 and 64 characters");
-  }
-
-  const expiresInDays = parseApiTokenDays(ctx.body.expiresInDays);
-  const token = generateApiToken();
-  const expiresAt = plusDaysIso(expiresInDays);
-
-  exec(
-    `INSERT INTO api_tokens (token_hash, token_prefix, user_id, name, expires_at)
-     VALUES (?, ?, ?, ?, ?)`,
-    sha256(token),
-    token.slice(0, 16),
-    ctx.user.id,
-    name,
-    expiresAt
-  );
-
-  const created = getOne("SELECT * FROM api_tokens WHERE rowid = last_insert_rowid()");
-  logAudit(ctx.user.id, "CREATE_API_TOKEN", "API_TOKEN", created.id, {
-    name,
-    expiresAt,
-  });
-
-  return {
-    message: "API token created. Save it now, it will not be shown again.",
-    token,
-    tokenInfo: sanitizeApiTokenRow(created),
-  };
-});
-
-addRoute("DELETE", "/api/auth/tokens/:id", { auth: true }, async (ctx) => {
-  const tokenId = Number(ctx.params.id);
-  if (!Number.isInteger(tokenId) || tokenId < 1) {
-    throw new ApiError(400, "id must be a positive integer");
-  }
-
-  const token = assertTokenManageAccess(ctx.user, tokenId);
-  if (!token.revoked_at) {
-    exec("UPDATE api_tokens SET revoked_at = ? WHERE id = ?", nowIso(), tokenId);
-    logAudit(ctx.user.id, "REVOKE_API_TOKEN", "API_TOKEN", tokenId, { name: token.name });
-  }
-
-  return { message: "API token revoked" };
-});
-
-addRoute("POST", "/api/auth/tokens/:id/revoke", { auth: true }, async (ctx) => {
-  // Compatibility route for clients that prefer POST for destructive actions.
-  const tokenId = Number(ctx.params.id);
-  if (!Number.isInteger(tokenId) || tokenId < 1) {
-    throw new ApiError(400, "id must be a positive integer");
-  }
-
-  const token = assertTokenManageAccess(ctx.user, tokenId);
-  if (!token.revoked_at) {
-    exec("UPDATE api_tokens SET revoked_at = ? WHERE id = ?", nowIso(), tokenId);
-    logAudit(ctx.user.id, "REVOKE_API_TOKEN", "API_TOKEN", tokenId, { name: token.name });
-  }
-
-  return { message: "API token revoked" };
-});
-
-addRoute("POST", "/api/auth/logout", { auth: true }, async (ctx) => {
-  if (ctx.user.authType === "API_TOKEN" && ctx.user.apiTokenId) {
-    exec("UPDATE api_tokens SET revoked_at = ? WHERE id = ?", nowIso(), ctx.user.apiTokenId);
-    logAudit(ctx.user.id, "REVOKE_API_TOKEN", "API_TOKEN", ctx.user.apiTokenId, {
-      selfRevoke: true,
-    });
-    return { message: "API token revoked" };
-  }
-
-  exec("UPDATE sessions SET revoked_at = ? WHERE id = ?", nowIso(), ctx.user.sessionId);
-  logAudit(ctx.user.id, "LOGOUT", "USER", ctx.user.id);
-  return { message: "Logged out" };
-});
-
-addRoute("GET", "/api/auth/me", { auth: true }, async (ctx) => {
-  const user = getOne("SELECT * FROM users WHERE id = ?", ctx.user.id);
-  const teams = getAll(
-    `SELECT t.id, t.name, t.description, t.color_key, tm.membership_role
-     FROM teams t
-     JOIN team_memberships tm ON tm.team_id = t.id
-     WHERE tm.user_id = ?
-     ORDER BY t.name ASC`,
-    ctx.user.id
-  );
-
-  return {
-    user: sanitizeUser(user),
-    auth: {
-      type: ctx.user.authType || "SESSION",
-      tokenName: ctx.user.authType === "API_TOKEN" ? ctx.user.tokenName || null : null,
-    },
-    teams: teams.map((team) => ({
-      id: team.id,
-      name: team.name,
-      description: team.description,
-      colorKey: team.color_key === null || team.color_key === undefined ? null : Number(team.color_key),
-      membershipRole: team.membership_role,
-    })),
-  };
-});
-
-addRoute("PATCH", "/api/auth/me", { auth: true }, async (ctx) => {
-  const body = ctx.body;
-  const user = getOne("SELECT * FROM users WHERE id = ?", ctx.user.id);
-  if (!user) {
-    throw new ApiError(404, "User not found");
-  }
-
-  const nextFullName = body.fullName !== undefined ? String(body.fullName).trim() : user.full_name;
-  const nextEmail = body.email !== undefined ? String(body.email).trim() || null : user.email;
-
-  if (!nextFullName) {
-    throw new ApiError(400, "fullName cannot be empty");
-  }
-
-  if (nextEmail) {
-    const emailOwner = getOne("SELECT id FROM users WHERE email = ? AND id <> ?", nextEmail, ctx.user.id);
-    if (emailOwner) {
-      throw new ApiError(409, "Email already used by another account");
-    }
-  }
-
-  exec("UPDATE users SET full_name = ?, email = ? WHERE id = ?", nextFullName, nextEmail, ctx.user.id);
-  logAudit(ctx.user.id, "UPDATE_PROFILE", "USER", ctx.user.id, { fullName: nextFullName, email: nextEmail });
-
-  const updated = getOne("SELECT * FROM users WHERE id = ?", ctx.user.id);
-  return { user: sanitizeUser(updated) };
-});
-
-addRoute("POST", "/api/auth/change-password", { auth: true }, async (ctx) => {
-  const currentPassword = String(ctx.body.currentPassword || "");
-  const newPassword = String(ctx.body.newPassword || "");
-
-  if (!currentPassword || !newPassword) {
-    throw new ApiError(400, "currentPassword and newPassword are required");
-  }
-
-  validatePassword(newPassword);
-
-  const user = getOne("SELECT * FROM users WHERE id = ?", ctx.user.id);
-  if (!user) {
-    throw new ApiError(404, "User not found");
-  }
-
-  if (!verifyPassword(currentPassword, user.password_hash)) {
-    throw new ApiError(401, "Current password is incorrect");
-  }
-
-  exec("UPDATE users SET password_hash = ? WHERE id = ?", hashPassword(newPassword), ctx.user.id);
-  logAudit(ctx.user.id, "CHANGE_PASSWORD", "USER", ctx.user.id);
-
-  return { message: "Password updated" };
-});
-
-addRoute("POST", "/api/auth/logout-all", { auth: true }, async (ctx) => {
-  const includeApiTokens = Boolean(ctx.body.includeApiTokens);
-  exec("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", nowIso(), ctx.user.id);
-  if (includeApiTokens) {
-    exec("UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", nowIso(), ctx.user.id);
-  }
-  logAudit(ctx.user.id, "LOGOUT_ALL", "USER", ctx.user.id);
-  return {
-    message: includeApiTokens ? "All sessions and API tokens revoked" : "All sessions revoked",
-  };
-});
-
-addRoute("GET", "/api/admin/users/pending", { auth: true, roles: [ROLES.ADMIN] }, async () => {
-  const users = getAll(
-    `SELECT * FROM users WHERE status = 'PENDING' ORDER BY created_at ASC`
-  ).map(sanitizeUser);
-  return { users };
-});
-
-addRoute("GET", "/api/admin/users/active", { auth: true, roles: [ROLES.ADMIN] }, async () => {
-  const users = getAll(
-    `SELECT id, username, full_name, email, role
-     FROM users
-     WHERE status = 'ACTIVE'
-     ORDER BY LOWER(full_name), LOWER(username)`
-  );
-
-  return {
-    users: users.map((user) => ({
-      id: user.id,
-      username: user.username,
-      fullName: user.full_name,
-      email: user.email,
-      role: user.role,
-    })),
-  };
-});
-
-function normalizeAdminUserStatus(rawValue, fallback = "ACTIVE") {
-  const status = String(rawValue || fallback).trim().toUpperCase();
-  if (!["PENDING", "ACTIVE", "REJECTED"].includes(status)) {
-    throw new ApiError(400, "status must be PENDING, ACTIVE or REJECTED");
-  }
-  return status;
-}
-
-function normalizeAdminManagedEmail(rawValue, fallback = null) {
-  if (rawValue === undefined) {
-    return fallback;
-  }
-  const email = String(rawValue || "").trim();
-  return email || null;
-}
-
-function getAdminUserTeamMemberships(userId) {
-  const rows = getAll(
-    `SELECT tm.team_id, tm.membership_role, tm.created_at,
-            t.name AS team_name, t.color_key
-     FROM team_memberships tm
-     JOIN teams t ON t.id = tm.team_id
-     WHERE tm.user_id = ?
-     ORDER BY LOWER(t.name) ASC, tm.team_id ASC`,
-    userId
-  );
-
-  return rows.map((row) => ({
-    teamId: row.team_id,
-    teamName: row.team_name,
-    colorKey: row.color_key === null || row.color_key === undefined ? null : Number(row.color_key),
-    membershipRole: row.membership_role,
-    joinedAt: row.created_at,
-  }));
-}
-
-function listAdminUsers() {
-  const rows = getAll(
-    `SELECT u.id, u.username, u.full_name, u.email, u.role, u.status,
-            u.approved_at, u.created_at,
-            approver.username AS approved_by_username
-     FROM users u
-     LEFT JOIN users approver ON approver.id = u.approved_by
-     ORDER BY
-       CASE u.status WHEN 'PENDING' THEN 0 WHEN 'ACTIVE' THEN 1 ELSE 2 END,
-       LOWER(u.full_name), LOWER(u.username)`
-  );
-
-  return rows.map((row) => {
-    const teams = getAdminUserTeamMemberships(row.id);
-    return {
-      id: row.id,
-      username: row.username,
-      fullName: row.full_name,
-      email: row.email,
-      role: row.role,
-      status: row.status,
-      approvedAt: row.approved_at || null,
-      approvedBy: row.approved_by_username || null,
-      createdAt: row.created_at,
-      teamCount: teams.length,
-      teams,
-    };
-  });
-}
-
-function getAdminUserDetails(userId) {
-  const row = getOne(
-    `SELECT u.id, u.username, u.full_name, u.email, u.role, u.status,
-            u.approved_at, u.created_at,
-            approver.username AS approved_by_username
-     FROM users u
-     LEFT JOIN users approver ON approver.id = u.approved_by
-     WHERE u.id = ?`,
-    userId
-  );
-
-  if (!row) {
-    throw new ApiError(404, "User not found");
-  }
-
-  return {
-    id: row.id,
-    username: row.username,
-    fullName: row.full_name,
-    email: row.email,
-    role: row.role,
-    status: row.status,
-    approvedAt: row.approved_at || null,
-    approvedBy: row.approved_by_username || null,
-    createdAt: row.created_at,
-    teams: getAdminUserTeamMemberships(row.id),
-  };
-}
-
-function validateAdminManagedMemberships(userId, teamMemberships) {
-  const memberships = [];
-  const seenTeamIds = new Set();
-
-  for (const rawMembership of normalizeList(teamMemberships)) {
-    const teamId = parseId(rawMembership?.teamId, "teamId");
-    if (seenTeamIds.has(teamId)) {
-      throw new ApiError(400, `Duplicate team membership for team ${teamId}`);
-    }
-    seenTeamIds.add(teamId);
-    assertTeamExists(teamId);
-    memberships.push({
-      teamId,
-      membershipRole: normalizeMembershipRole(rawMembership?.membershipRole, "MEMBER"),
-    });
-  }
-
-  const currentTeamIds = getAll(
-    `SELECT team_id
-     FROM team_memberships
-     WHERE user_id = ?`,
-    userId
-  ).map((row) => Number(row.team_id));
-
-  const nextMembershipMap = new Map(memberships.map((membership) => [membership.teamId, membership.membershipRole]));
-  const affectedTeamIds = Array.from(new Set([...currentTeamIds, ...memberships.map((membership) => membership.teamId)]));
-
-  for (const teamId of affectedTeamIds) {
-    const otherLeadCount = Number(
-      getOne(
-        `SELECT COUNT(*) AS count
-         FROM team_memberships
-         WHERE team_id = ? AND membership_role = 'LEAD' AND user_id <> ?`,
-        teamId,
-        userId
-      )?.count || 0
-    );
-    const nextRole = nextMembershipMap.get(teamId) || null;
-    const nextLeadCount = otherLeadCount + (nextRole === "LEAD" ? 1 : 0);
-    if (nextLeadCount <= 0) {
-      throw new ApiError(400, `Team ${teamId} must keep at least one leader`);
-    }
-  }
-
-  return memberships;
-}
-
-addRoute("GET", "/api/admin/users", { auth: true, roles: [ROLES.ADMIN] }, async () => {
-  return { users: listAdminUsers() };
-});
-
-addRoute("GET", "/api/admin/users/:id", { auth: true, roles: [ROLES.ADMIN] }, async (ctx) => {
-  const userId = parseId(ctx.params.id, "userId");
-  return { user: getAdminUserDetails(userId) };
-});
-
-addRoute("PATCH", "/api/admin/users/:id", { auth: true, roles: [ROLES.ADMIN] }, async (ctx) => {
-  const userId = parseId(ctx.params.id, "userId");
-  const existing = getOne("SELECT * FROM users WHERE id = ?", userId);
-  if (!existing) {
-    throw new ApiError(404, "User not found");
-  }
-
-  const nextUsername =
-    ctx.body.username !== undefined ? String(ctx.body.username || "").trim() : existing.username;
-  validateUsername(nextUsername);
-
-  const nextFullName =
-    ctx.body.fullName !== undefined ? String(ctx.body.fullName || "").trim() : existing.full_name;
-  if (!nextFullName) {
-    throw new ApiError(400, "fullName is required");
-  }
-
-  const nextEmail = normalizeAdminManagedEmail(ctx.body.email, existing.email);
-  const nextRole =
-    ctx.body.role !== undefined ? String(ctx.body.role || "").trim().toUpperCase() : existing.role;
-  validateRole(nextRole, true);
-
-  const nextStatus =
-    ctx.body.status !== undefined ? normalizeAdminUserStatus(ctx.body.status, existing.status) : existing.status;
-
-  const newPassword = ctx.body.newPassword !== undefined ? String(ctx.body.newPassword || "") : "";
-  if (newPassword) {
-    validatePassword(newPassword);
-  }
-
-  const updateMemberships = ctx.body.teamMemberships !== undefined;
-  const nextMemberships = updateMemberships
-    ? validateAdminManagedMemberships(userId, ctx.body.teamMemberships)
-    : null;
-
-  const conflictingUsername = getOne(
-    "SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id <> ?",
-    nextUsername,
-    userId
-  );
-  if (conflictingUsername) {
-    throw new ApiError(409, "Username already exists");
-  }
-
-  if (nextEmail) {
-    const conflictingEmail = getOne(
-      "SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND id <> ?",
-      nextEmail,
-      userId
-    );
-    if (conflictingEmail) {
-      throw new ApiError(409, "Email already exists");
-    }
-  }
-
-  const approvedBy =
-    nextStatus === "ACTIVE" || nextStatus === "REJECTED"
-      ? ctx.user.id
-      : null;
-  const approvedAt =
-    nextStatus === "ACTIVE" || nextStatus === "REJECTED"
-      ? nowIso()
-      : null;
-
-  withTransaction(() => {
-    exec(
-      `UPDATE users
-       SET username = ?, full_name = ?, email = ?, role = ?, status = ?, approved_by = ?, approved_at = ?
-       WHERE id = ?`,
-      nextUsername,
-      nextFullName,
-      nextEmail,
-      nextRole,
-      nextStatus,
-      approvedBy,
-      approvedAt,
-      userId
-    );
-
-    if (newPassword) {
-      exec("UPDATE users SET password_hash = ? WHERE id = ?", hashPassword(newPassword), userId);
-      exec("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", nowIso(), userId);
-      exec("UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", nowIso(), userId);
-    }
-
-    if (updateMemberships) {
-      exec("DELETE FROM team_memberships WHERE user_id = ?", userId);
-      for (const membership of nextMemberships) {
-        exec(
-          `INSERT INTO team_memberships (user_id, team_id, membership_role)
-           VALUES (?, ?, ?)`,
-          userId,
-          membership.teamId,
-          membership.membershipRole
-        );
-      }
-    }
-  });
-
-  logAudit(ctx.user.id, "ADMIN_UPDATE_USER", "USER", userId, {
-    role: nextRole,
-    status: nextStatus,
-    resetPassword: Boolean(newPassword),
-    teamMembershipsUpdated: updateMemberships,
-  });
-
-  return { user: getAdminUserDetails(userId) };
-});
-
-addRoute("PATCH", "/api/admin/users/:id/approve", { auth: true, roles: [ROLES.ADMIN] }, async (ctx) => {
-  const userId = Number(ctx.params.id);
-  const requestedRole = String(ctx.body.role || ROLES.TECHNICIAN).toUpperCase();
-  validateRole(requestedRole, true);
-
-  const user = getOne("SELECT * FROM users WHERE id = ?", userId);
-  if (!user) {
-    throw new ApiError(404, "User not found");
-  }
-
-  if (user.status !== "PENDING") {
-    throw new ApiError(400, "User is not pending approval");
-  }
-
-  exec(
-    `UPDATE users
-     SET status = 'ACTIVE', role = ?, approved_by = ?, approved_at = ?
-     WHERE id = ?`,
-    requestedRole,
-    ctx.user.id,
-    nowIso(),
-    userId
-  );
-
-  logAudit(ctx.user.id, "APPROVE_USER", "USER", userId, { role: requestedRole });
-  return { message: "User approved" };
-});
-
-addRoute("PATCH", "/api/admin/users/:id/reject", { auth: true, roles: [ROLES.ADMIN] }, async (ctx) => {
-  const userId = Number(ctx.params.id);
-  const user = getOne("SELECT * FROM users WHERE id = ?", userId);
-  if (!user) {
-    throw new ApiError(404, "User not found");
-  }
-
-  if (user.status !== "PENDING") {
-    throw new ApiError(400, "User is not pending approval");
-  }
-
-  exec("UPDATE users SET status = 'REJECTED', approved_by = ?, approved_at = ? WHERE id = ?", ctx.user.id, nowIso(), userId);
-  logAudit(ctx.user.id, "REJECT_USER", "USER", userId);
-  return { message: "User rejected" };
-});
-
 function parseId(value, fieldName) {
   const id = Number(value);
   if (!Number.isInteger(id) || id < 1) {
@@ -1650,146 +632,18 @@ function parseId(value, fieldName) {
   return id;
 }
 
-function normalizeTeamName(rawValue) {
-  const name = String(rawValue || "").trim();
-  if (!name) {
-    throw new ApiError(400, "name is required");
-  }
-  return name;
-}
-
-function normalizeTeamDescription(rawValue, fallback = null) {
-  if (rawValue === undefined) {
-    return fallback;
-  }
-
-  const description = String(rawValue || "").trim();
-  return description || null;
-}
-
-function normalizeTeamColorKey(rawValue, fallback = null) {
-  if (rawValue === undefined) {
-    return fallback;
-  }
-
-  if (rawValue === null || String(rawValue).trim() === "") {
-    return null;
-  }
-
-  const colorKey = Number(rawValue);
-  if (!Number.isInteger(colorKey) || colorKey < TEAM_COLOR_KEY_MIN || colorKey > TEAM_COLOR_KEY_MAX) {
-    throw new ApiError(
-      400,
-      `colorKey must be an integer between ${TEAM_COLOR_KEY_MIN} and ${TEAM_COLOR_KEY_MAX}`
-    );
-  }
-
-  return colorKey;
-}
-
-function normalizeMembershipRole(rawValue, fallback = "MEMBER") {
-  const role = String(rawValue || fallback).trim().toUpperCase();
-  if (!["LEAD", "MEMBER"].includes(role)) {
-    throw new ApiError(400, "membershipRole must be LEAD or MEMBER");
-  }
-  return role;
-}
-
-function assertTeamExists(teamId) {
-  const team = getOne("SELECT * FROM teams WHERE id = ?", teamId);
-  if (!team) {
-    throw new ApiError(404, "Team not found");
-  }
-  return team;
-}
-
-function assertActiveUser(userId) {
-  const user = getOne("SELECT id, username, full_name, email, role, status FROM users WHERE id = ?", userId);
-  if (!user) {
-    throw new ApiError(404, "User not found");
-  }
-  if (user.status !== "ACTIVE") {
-    throw new ApiError(400, "User must be ACTIVE to join a team");
-  }
-  return user;
-}
-
-function teamLeadCount(teamId) {
-  const row = getOne(
-    `SELECT COUNT(*) AS count
-     FROM team_memberships
-     WHERE team_id = ? AND membership_role = 'LEAD'`,
-    teamId
-  );
-  return Number(row?.count || 0);
-}
-
-function assertTeamAccess(user, teamId) {
-  assertTeamExists(teamId);
-  if (!canUserAccessTeam(user, teamId)) {
-    throw new ApiError(403, "You are not allowed to access this team");
-  }
-}
-
-function assertTeamManageAccess(user, teamId) {
-  assertTeamExists(teamId);
-  if (!canUserManageTeam(user, teamId)) {
-    throw new ApiError(403, "You are not allowed to manage this team");
-  }
-}
-
-function normalizeDeniedUserIds(value) {
-  const ids = new Set();
-  for (const raw of normalizeList(value)) {
-    if (!Number.isInteger(raw) || raw <= 0) {
-      throw new ApiError(400, "Each deniedUserId must be a positive integer");
-    }
-    ids.add(raw);
-  }
-  return Array.from(ids.values());
-}
-
-function normalizeSourceRoleGrants(value, fallbackToAll = false) {
-  const requestedRoles = normalizeList(value);
-  if (!requestedRoles.length && fallbackToAll) {
-    return [...SOURCE_ACCESS_FILTER_ROLES];
-  }
-
-  const roles = new Set();
-  for (const raw of requestedRoles) {
-    const role = String(raw || "").trim().toUpperCase();
-    if (!SOURCE_ACCESS_FILTER_ROLES.includes(role)) {
-      throw new ApiError(400, `Invalid source role filter: ${role || "(empty)"}`);
-    }
-    roles.add(role);
-  }
-  return Array.from(roles.values());
-}
-
-function getSourceRoleGrantCodes(sourceId) {
+function getSourceUserAccessGrants(sourceId) {
   return getAll(
-    `SELECT role
-     FROM source_role_acl
+    `SELECT user_id, can_view_sensitive
+     FROM source_user_access
      WHERE source_id = ?
-     ORDER BY CASE role
-       WHEN 'MANAGER' THEN 1
-       WHEN 'SCIENTIST' THEN 2
-       WHEN 'TECHNICIAN' THEN 3
-       ELSE 100
-     END`,
+     ORDER BY user_id ASC`,
     sourceId
-  ).map((row) => String(row.role || "").trim().toUpperCase());
-}
-
-function getSourceMemberAclStrict(sourceId) {
-  return Number(
-    getOne(
-      `SELECT member_acl_strict
-       FROM source_access_config
-       WHERE source_id = ?`,
-      sourceId
-    )?.member_acl_strict || 0
-  ) === 1;
+  ).map((row) => ({
+    subjectType: "USER",
+    subjectId: Number(row.user_id),
+    canViewSensitive: Boolean(row.can_view_sensitive),
+  }));
 }
 
 function validateUsersAgainstGrantedTeams(teamIds, userIds, creatorUserId, errorLabel) {
@@ -1825,10 +679,6 @@ function validateUsersAgainstGrantedTeams(teamIds, userIds, creatorUserId, error
   }
 }
 
-function validateDeniedUsersAgainstTeams(teamIds, deniedUserIds, creatorUserId) {
-  validateUsersAgainstGrantedTeams(teamIds, deniedUserIds, creatorUserId, "denied users");
-}
-
 function validateUserGrantsAgainstTeams(teamIds, userGrants, creatorUserId) {
   validateUsersAgainstGrantedTeams(
     teamIds,
@@ -1840,628 +690,87 @@ function validateUserGrantsAgainstTeams(teamIds, userGrants, creatorUserId) {
   );
 }
 
-function getTeamLinkedStats(teamId) {
-  return {
-    waypoints: Number(getOne("SELECT COUNT(*) AS count FROM waypoints WHERE team_id = ?", teamId)?.count || 0),
-    samples: Number(getOne("SELECT COUNT(*) AS count FROM subsamples WHERE team_id = ?", teamId)?.count || 0),
-    experiments: Number(getOne("SELECT COUNT(*) AS count FROM experiments WHERE team_id = ?", teamId)?.count || 0),
-  };
-}
+const mosquitoTaxonomyDomain = createMosquitoTaxonomyDomain({
+  addRoute,
+  ApiError,
+  SOURCE_MANAGER_ROLES,
+  getAll,
+  getOne,
+  exec,
+  logAudit,
+  nowIso,
+  safeJsonParse,
+  assertBodyField,
+  parseId,
+});
+const { validateMosquitoPublicData } = mosquitoTaxonomyDomain;
+mosquitoTaxonomyDomain.registerRoutes();
 
-function parseTransferTeamId(ctx) {
-  const raw = ctx.body.transferTeamId ?? ctx.query.transferTeamId;
-  if (raw === undefined || raw === null || String(raw).trim() === "") {
-    return null;
-  }
-  return parseId(raw, "transferTeamId");
-}
+const teamDomain = createTeamDomain({
+  addRoute,
+  ApiError,
+  ADMIN_ONLY_ROLES,
+  ROLES,
+  TEAM_COLOR_KEY_MIN,
+  TEAM_COLOR_KEY_MAX,
+  normalizeList,
+  getAll,
+  getOne,
+  exec,
+  withTransaction,
+  logAudit,
+  parseId,
+  canUserAccessTeam,
+  canUserManageTeam,
+});
+const {
+  assertTeamExists,
+  assertTeamAccess,
+  assertTeamManageAccess,
+  normalizeMembershipRole,
+} = teamDomain;
+teamDomain.registerRoutes();
 
-function getAutoTransferTeam(user, teamId) {
-  if (user.role === ROLES.ADMIN) {
-    return (
-      getOne(
-        `SELECT id, name
-         FROM teams
-         WHERE id <> ?
-         ORDER BY LOWER(name) ASC, id ASC
-         LIMIT 1`,
-        teamId
-      ) || null
-    );
-  }
-
-  return (
-    getOne(
-      `SELECT t.id, t.name
-       FROM teams t
-       JOIN team_memberships tm ON tm.team_id = t.id
-       WHERE tm.user_id = ?
-         AND t.id <> ?
-       ORDER BY CASE tm.membership_role WHEN 'LEAD' THEN 0 ELSE 1 END, LOWER(t.name) ASC, t.id ASC
-       LIMIT 1`,
-      user.id,
-      teamId
-    ) || null
-  );
-}
-
-function buildAutoTransferTeamName() {
-  const baseName = "Transferred Records Team";
-  let candidate = baseName;
-  let suffix = 2;
-  while (getOne("SELECT id FROM teams WHERE LOWER(name) = LOWER(?)", candidate)) {
-    candidate = `${baseName} ${suffix}`;
-    suffix += 1;
-  }
-  return candidate;
-}
-
-function createAutoTransferTeam(user) {
-  const name = buildAutoTransferTeamName();
-  const description = "Auto-created fallback team for records transferred during team deletion.";
-  const result = exec(
-    "INSERT INTO teams (name, description, created_by) VALUES (?, ?, ?)",
-    name,
-    description,
-    user.id
-  );
-  const teamId = Number(result.lastInsertRowid);
-  exec(
-    `INSERT OR IGNORE INTO team_memberships (user_id, team_id, membership_role)
-     VALUES (?, ?, 'LEAD')`,
-    user.id,
-    teamId
-  );
-  return assertTeamExists(teamId);
-}
-
-function getTeamMembers(teamId) {
-  const rows = getAll(
-    `SELECT tm.user_id, tm.team_id, tm.membership_role, tm.created_at,
-            u.username, u.full_name, u.email, u.role, u.status
-     FROM team_memberships tm
-     JOIN users u ON u.id = tm.user_id
-     WHERE tm.team_id = ?
-     ORDER BY CASE tm.membership_role WHEN 'LEAD' THEN 0 ELSE 1 END, LOWER(u.full_name), LOWER(u.username)`,
-    teamId
-  );
-
-  return rows.map((row) => ({
-    userId: row.user_id,
-    teamId: row.team_id,
-    membershipRole: row.membership_role,
-    joinedAt: row.created_at,
-    user: {
-      id: row.user_id,
-      username: row.username,
-      fullName: row.full_name,
-      email: row.email,
-      role: row.role,
-      status: row.status,
-    },
-  }));
-}
-
-function listTeamsForUser(user) {
-  const whereClause = user.role === ROLES.ADMIN ? "" : "WHERE mytm.user_id IS NOT NULL";
-  const rows = getAll(
-    `SELECT t.id, t.name, t.description, t.color_key, t.created_at,
-            creator.username AS created_by,
-            mytm.membership_role AS my_membership_role,
-            COALESCE(stats.member_count, 0) AS member_count,
-            COALESCE(stats.lead_count, 0) AS lead_count
-     FROM teams t
-     JOIN users creator ON creator.id = t.created_by
-     LEFT JOIN team_memberships mytm
-       ON mytm.team_id = t.id AND mytm.user_id = ?
-     LEFT JOIN (
-       SELECT team_id,
-              COUNT(*) AS member_count,
-              SUM(CASE WHEN membership_role = 'LEAD' THEN 1 ELSE 0 END) AS lead_count
-       FROM team_memberships
-       GROUP BY team_id
-     ) stats ON stats.team_id = t.id
-     ${whereClause}
-     ORDER BY t.name ASC`,
-    user.id
-  );
-
-  return rows.map((team) => ({
-    id: team.id,
-    name: team.name,
-    description: team.description,
-    colorKey: team.color_key === null || team.color_key === undefined ? null : Number(team.color_key),
-    createdBy: team.created_by,
-    createdAt: team.created_at,
-    membershipRole: team.my_membership_role || null,
-    memberCount: Number(team.member_count || 0),
-    leadCount: Number(team.lead_count || 0),
-    canManage:
-      user.role === ROLES.ADMIN ||
-      Boolean(team.my_membership_role) &&
-        (team.my_membership_role === "LEAD" || user.role === ROLES.MANAGER),
-    canDelete:
-      user.role === ROLES.ADMIN ||
-      Boolean(team.my_membership_role) &&
-        (team.my_membership_role === "LEAD" || user.role === ROLES.MANAGER),
-  }));
-}
-
-function getTeamDetailsForUser(user, teamId) {
-  const rows = getAll(
-    `SELECT t.id, t.name, t.description, t.color_key, t.created_at,
-            creator.username AS created_by,
-            mytm.membership_role AS my_membership_role,
-            COALESCE(stats.member_count, 0) AS member_count,
-            COALESCE(stats.lead_count, 0) AS lead_count
-     FROM teams t
-     JOIN users creator ON creator.id = t.created_by
-     LEFT JOIN team_memberships mytm
-       ON mytm.team_id = t.id AND mytm.user_id = ?
-     LEFT JOIN (
-       SELECT team_id,
-              COUNT(*) AS member_count,
-              SUM(CASE WHEN membership_role = 'LEAD' THEN 1 ELSE 0 END) AS lead_count
-       FROM team_memberships
-       GROUP BY team_id
-     ) stats ON stats.team_id = t.id
-     WHERE t.id = ?`,
-    user.id,
-    teamId
-  );
-
-  const row = rows[0];
-  if (!row) {
-    throw new ApiError(404, "Team not found");
-  }
-
-  const members = getTeamMembers(teamId);
-  const canManage = canUserManageTeam(user, teamId);
-  const canDelete = canManage;
-
-  return {
-    id: row.id,
-    name: row.name,
-    description: row.description,
-    colorKey: row.color_key === null || row.color_key === undefined ? null : Number(row.color_key),
-    createdBy: row.created_by,
-    createdAt: row.created_at,
-    membershipRole: row.my_membership_role || null,
-    memberCount: Number(row.member_count || 0),
-    leadCount: Number(row.lead_count || 0),
-    canManage,
-    canDelete,
-    members,
-  };
-}
-
-function parseLeadUserIds(body) {
-  const ids = new Set();
-
-  if (Array.isArray(body.leadUserIds)) {
-    for (const value of body.leadUserIds) {
-      if (Number.isInteger(value) && value > 0) {
-        ids.add(value);
-      }
-    }
-  }
-
-  if (Number.isInteger(body.leadUserId) && body.leadUserId > 0) {
-    ids.add(body.leadUserId);
-  }
-
-  return Array.from(ids.values());
-}
-
-addRoute("POST", "/api/teams", { auth: true, roles: [ROLES.ADMIN] }, async (ctx) => {
-  const name = normalizeTeamName(ctx.body.name);
-  const description = normalizeTeamDescription(ctx.body.description, null);
-  const colorKey = normalizeTeamColorKey(ctx.body.colorKey, null);
-  const leadUserIds = parseLeadUserIds(ctx.body).filter((userId) => userId !== ctx.user.id);
-  const existingByName = getOne(
-    "SELECT id FROM teams WHERE LOWER(name) = LOWER(?)",
-    name
-  );
-  if (existingByName) {
-    throw new ApiError(409, "Team name already exists");
-  }
-
-  for (const leadUserId of leadUserIds) {
-    assertActiveUser(leadUserId);
-  }
-
-  const created = withTransaction(() => {
-    const result = exec(
-      "INSERT INTO teams (name, description, color_key, created_by) VALUES (?, ?, ?, ?)",
-      name,
-      description,
-      colorKey,
-      ctx.user.id
-    );
-
-    const teamId = result.lastInsertRowid;
-
-    exec(
-      `INSERT OR IGNORE INTO team_memberships (user_id, team_id, membership_role)
-       VALUES (?, ?, 'LEAD')`,
-      ctx.user.id,
-      teamId
-    );
-
-    for (const leadUserId of leadUserIds) {
-      exec(
-        `INSERT OR IGNORE INTO team_memberships (user_id, team_id, membership_role)
-         VALUES (?, ?, 'LEAD')`,
-        leadUserId,
-        teamId
-      );
-    }
-
-    return getOne("SELECT * FROM teams WHERE id = ?", teamId);
-  });
-
-  logAudit(ctx.user.id, "CREATE_TEAM", "TEAM", created.id, { leadUserIds, colorKey });
-  return {
-    team: getTeamDetailsForUser(ctx.user, created.id),
-  };
+registerAuthAdminRoutes({
+  addRoute,
+  ApiError,
+  ADMIN_ONLY_ROLES,
+  ROLES,
+  SESSION_HOURS,
+  normalizeList,
+  getAll,
+  getOne,
+  exec,
+  withTransaction,
+  logAudit,
+  nowIso,
+  plusHoursIso,
+  plusDaysIso,
+  hashPassword,
+  verifyPassword,
+  generateApiToken,
+  generateSessionToken,
+  sha256,
+  sanitizeUser,
+  sanitizeApiTokenRow,
+  validatePassword,
+  validateUsername,
+  validateRole,
+  parseApiTokenDays,
+  assertTokenManageAccess,
+  assertTeamExists,
+  normalizeMembershipRole,
+  parseId,
+  isValidEmail: (value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value || "").trim()),
+  mailService,
 });
 
-addRoute("GET", "/api/teams", { auth: true }, async (ctx) => {
-  return { teams: listTeamsForUser(ctx.user) };
+registerBackupRoutes({
+  addRoute,
+  ApiError,
+  ADMIN_ONLY_ROLES,
+  logAudit,
 });
-
-addRoute("GET", "/api/teams/:id", { auth: true }, async (ctx) => {
-  const teamId = parseId(ctx.params.id, "teamId");
-  assertTeamAccess(ctx.user, teamId);
-  return { team: getTeamDetailsForUser(ctx.user, teamId) };
-});
-
-function updateTeam(ctx, teamId) {
-  assertTeamManageAccess(ctx.user, teamId);
-
-  const existing = getOne("SELECT * FROM teams WHERE id = ?", teamId);
-  const nextName =
-    ctx.body.name !== undefined ? normalizeTeamName(ctx.body.name) : existing.name;
-  const existingByName = getOne(
-    "SELECT id FROM teams WHERE LOWER(name) = LOWER(?) AND id <> ?",
-    nextName,
-    teamId
-  );
-  if (existingByName) {
-    throw new ApiError(409, "Team name already exists");
-  }
-  const nextDescription = normalizeTeamDescription(ctx.body.description, existing.description);
-  const requestedColorUpdate = Object.prototype.hasOwnProperty.call(ctx.body, "colorKey");
-  const nextColorKey = requestedColorUpdate
-    ? normalizeTeamColorKey(ctx.body.colorKey, existing.color_key)
-    : existing.color_key;
-
-  exec(
-    "UPDATE teams SET name = ?, description = ?, color_key = ? WHERE id = ?",
-    nextName,
-    nextDescription,
-    nextColorKey,
-    teamId
-  );
-  logAudit(ctx.user.id, "UPDATE_TEAM", "TEAM", teamId, { name: nextName, colorKey: nextColorKey });
-
-  return { team: getTeamDetailsForUser(ctx.user, teamId) };
-}
-
-addRoute("PATCH", "/api/teams/:id", { auth: true }, async (ctx) => {
-  const teamId = parseId(ctx.params.id, "teamId");
-  return updateTeam(ctx, teamId);
-});
-
-addRoute("POST", "/api/teams/:id", { auth: true }, async (ctx) => {
-  // Compatibility route for clients that submit "save" via POST.
-  const teamId = parseId(ctx.params.id, "teamId");
-  return updateTeam(ctx, teamId);
-});
-
-function deleteTeam(ctx, teamId) {
-  assertTeamExists(teamId);
-
-  if (!canUserManageTeam(ctx.user, teamId)) {
-    throw new ApiError(403, "You are not allowed to delete this team");
-  }
-
-  const linked = getTeamLinkedStats(teamId);
-  const hasLinkedData = linked.waypoints > 0 || linked.samples > 0 || linked.experiments > 0;
-
-  let transferTeam = null;
-  let autoCreatedTransferTeam = null;
-  if (hasLinkedData) {
-    const requestedTransferTeamId = parseTransferTeamId(ctx);
-    const transferTeamId = requestedTransferTeamId ?? getAutoTransferTeam(ctx.user, teamId)?.id ?? null;
-
-    if (!transferTeamId) {
-      autoCreatedTransferTeam = createAutoTransferTeam(ctx.user);
-      transferTeam = autoCreatedTransferTeam;
-    }
-
-    if (!transferTeam) {
-      if (transferTeamId === teamId) {
-        throw new ApiError(400, "transferTeamId must be different from teamId");
-      }
-
-      transferTeam = assertTeamExists(transferTeamId);
-      if (ctx.user.role !== ROLES.ADMIN && !canUserManageTeam(ctx.user, transferTeam.id)) {
-        throw new ApiError(403, "You are not allowed to transfer records to this team");
-      }
-    }
-  }
-
-  withTransaction(() => {
-    if (transferTeam) {
-      exec("UPDATE waypoints SET team_id = ? WHERE team_id = ?", transferTeam.id, teamId);
-      exec("UPDATE subsamples SET team_id = ? WHERE team_id = ?", transferTeam.id, teamId);
-      exec("UPDATE experiments SET team_id = ? WHERE team_id = ?", transferTeam.id, teamId);
-
-      exec(
-        `INSERT INTO source_acl (source_id, subject_type, subject_id, can_view_sensitive)
-         SELECT source_id, 'TEAM', ?, can_view_sensitive
-         FROM source_acl
-         WHERE subject_type = 'TEAM' AND subject_id = ?
-         ON CONFLICT(source_id, subject_type, subject_id) DO UPDATE SET
-           can_view_sensitive = MAX(source_acl.can_view_sensitive, excluded.can_view_sensitive)`,
-        transferTeam.id,
-        teamId
-      );
-
-      exec(
-        `INSERT INTO team_memberships (user_id, team_id, membership_role)
-         SELECT user_id, ?, membership_role
-         FROM team_memberships
-         WHERE team_id = ?
-         ON CONFLICT(user_id, team_id) DO UPDATE SET
-           membership_role = CASE
-             WHEN team_memberships.membership_role = 'LEAD' OR excluded.membership_role = 'LEAD' THEN 'LEAD'
-             ELSE 'MEMBER'
-           END`,
-        transferTeam.id,
-        teamId
-      );
-    }
-
-    exec("DELETE FROM team_memberships WHERE team_id = ?", teamId);
-    exec("DELETE FROM source_acl WHERE subject_type = 'TEAM' AND subject_id = ?", teamId);
-    exec("DELETE FROM teams WHERE id = ?", teamId);
-  });
-
-  logAudit(ctx.user.id, "DELETE_TEAM", "TEAM", teamId, {
-    transferTeamId: transferTeam?.id || null,
-    autoCreatedTransferTeamId: autoCreatedTransferTeam?.id || null,
-    linked,
-  });
-
-  if (transferTeam) {
-    return {
-      message: autoCreatedTransferTeam
-        ? `Team deleted. Linked records were moved to auto-created team ${transferTeam.name}.`
-        : `Team deleted. Linked records were moved to ${transferTeam.name}.`,
-      transferTeamId: transferTeam.id,
-      autoCreatedTransferTeam: autoCreatedTransferTeam
-        ? {
-            id: autoCreatedTransferTeam.id,
-            name: autoCreatedTransferTeam.name,
-          }
-        : null,
-    };
-  }
-
-  return { message: "Team deleted" };
-}
-
-addRoute("DELETE", "/api/teams/:id", { auth: true }, async (ctx) => {
-  return deleteTeam(ctx, parseId(ctx.params.id, "teamId"));
-});
-
-addRoute("POST", "/api/teams/:id/delete", { auth: true }, async (ctx) => {
-  // Compatibility route for clients that cannot send DELETE reliably.
-  return deleteTeam(ctx, parseId(ctx.params.id, "teamId"));
-});
-
-addRoute("GET", "/api/users/search", { auth: true, roles: [ROLES.ADMIN] }, async (ctx) => {
-  const q = String(ctx.query.q || "").trim().toLowerCase();
-  const like = `%${q}%`;
-  const limit = Math.max(1, Math.min(Number(ctx.query.limit || 12), 25));
-
-  const users = getAll(
-    `SELECT id, username, full_name, email, role
-     FROM users
-     WHERE status = 'ACTIVE'
-       AND id <> ?
-       AND (
-         ? = ''
-         OR LOWER(username) LIKE ?
-         OR LOWER(full_name) LIKE ?
-         OR LOWER(COALESCE(email, '')) LIKE ?
-       )
-     ORDER BY LOWER(full_name), LOWER(username)
-     LIMIT ?`,
-    ctx.user.id,
-    q,
-    like,
-    like,
-    like,
-    limit
-  );
-
-  return {
-    users: users.map((user) => ({
-      id: user.id,
-      username: user.username,
-      fullName: user.full_name,
-      email: user.email,
-      role: user.role,
-    })),
-  };
-});
-
-addRoute("GET", "/api/teams/:id/member-candidates", { auth: true }, async (ctx) => {
-  const teamId = parseId(ctx.params.id, "teamId");
-  assertTeamManageAccess(ctx.user, teamId);
-
-  const q = String(ctx.query.q || "").trim().toLowerCase();
-  const like = `%${q}%`;
-  const limit = Math.max(1, Math.min(Number(ctx.query.limit || 12), 25));
-
-  const rows = getAll(
-    `SELECT u.id, u.username, u.full_name, u.email, u.role,
-            tm.id AS membership_id, tm.membership_role
-     FROM users u
-     LEFT JOIN team_memberships tm
-       ON tm.user_id = u.id AND tm.team_id = ?
-     WHERE u.status = 'ACTIVE'
-       AND u.id <> ?
-       AND (
-         ? = ''
-         OR LOWER(u.username) LIKE ?
-         OR LOWER(u.full_name) LIKE ?
-         OR LOWER(COALESCE(u.email, '')) LIKE ?
-       )
-     ORDER BY CASE WHEN tm.id IS NULL THEN 0 ELSE 1 END, LOWER(u.full_name), LOWER(u.username)
-     LIMIT ?`,
-    teamId,
-    ctx.user.id,
-    q,
-    like,
-    like,
-    like,
-    limit
-  );
-
-  return {
-    users: rows.map((row) => ({
-      id: row.id,
-      username: row.username,
-      fullName: row.full_name,
-      email: row.email,
-      role: row.role,
-      isMember: Boolean(row.membership_id),
-      membershipRole: row.membership_role || null,
-    })),
-  };
-});
-
-addRoute("POST", "/api/teams/:id/members", { auth: true }, async (ctx) => {
-  const teamId = parseId(ctx.params.id, "teamId");
-  const userId = parseId(ctx.body.userId, "userId");
-  const membershipRole = normalizeMembershipRole(ctx.body.membershipRole, "MEMBER");
-
-  assertTeamManageAccess(ctx.user, teamId);
-  assertActiveUser(userId);
-
-  exec(
-    `INSERT INTO team_memberships (user_id, team_id, membership_role)
-     VALUES (?, ?, ?)
-     ON CONFLICT(user_id, team_id) DO UPDATE SET membership_role = excluded.membership_role`,
-    userId,
-    teamId,
-    membershipRole
-  );
-
-  logAudit(ctx.user.id, "UPSERT_TEAM_MEMBER", "TEAM", teamId, { userId, membershipRole });
-
-  const member = getOne(
-    `SELECT tm.user_id, tm.membership_role, tm.created_at,
-            u.username, u.full_name, u.email, u.role, u.status
-     FROM team_memberships tm
-     JOIN users u ON u.id = tm.user_id
-     WHERE tm.team_id = ? AND tm.user_id = ?`,
-    teamId,
-    userId
-  );
-
-  return {
-    member: {
-      userId: member.user_id,
-      membershipRole: member.membership_role,
-      joinedAt: member.created_at,
-      user: {
-        id: member.user_id,
-        username: member.username,
-        fullName: member.full_name,
-        email: member.email,
-        role: member.role,
-        status: member.status,
-      },
-    },
-    team: getTeamDetailsForUser(ctx.user, teamId),
-  };
-});
-
-function updateTeamMemberRole(ctx, teamId, userId) {
-  const membershipRole = normalizeMembershipRole(ctx.body.membershipRole, null);
-
-  assertTeamManageAccess(ctx.user, teamId);
-
-  const existing = getOne(
-    "SELECT membership_role FROM team_memberships WHERE team_id = ? AND user_id = ?",
-    teamId,
-    userId
-  );
-  if (!existing) {
-    throw new ApiError(404, "Team member not found");
-  }
-
-  if (existing.membership_role === "LEAD" && membershipRole === "MEMBER" && teamLeadCount(teamId) <= 1) {
-    throw new ApiError(400, "A team must keep at least one leader");
-  }
-
-  exec(
-    "UPDATE team_memberships SET membership_role = ? WHERE team_id = ? AND user_id = ?",
-    membershipRole,
-    teamId,
-    userId
-  );
-
-  logAudit(ctx.user.id, "UPDATE_TEAM_MEMBER_ROLE", "TEAM", teamId, { userId, membershipRole });
-  return { team: getTeamDetailsForUser(ctx.user, teamId) };
-}
-
-addRoute("PATCH", "/api/teams/:id/members/:userId", { auth: true }, async (ctx) => {
-  const teamId = parseId(ctx.params.id, "teamId");
-  const userId = parseId(ctx.params.userId, "userId");
-  return updateTeamMemberRole(ctx, teamId, userId);
-});
-
-addRoute("POST", "/api/teams/:id/members/:userId", { auth: true }, async (ctx) => {
-  // Compatibility route for clients that save role changes via POST.
-  const teamId = parseId(ctx.params.id, "teamId");
-  const userId = parseId(ctx.params.userId, "userId");
-  return updateTeamMemberRole(ctx, teamId, userId);
-});
-
-addRoute(
-  "DELETE",
-  "/api/teams/:id/members/:userId",
-  { auth: true },
-  async (ctx) => {
-    const teamId = parseId(ctx.params.id, "teamId");
-    const userId = parseId(ctx.params.userId, "userId");
-
-    assertTeamManageAccess(ctx.user, teamId);
-
-    const membership = getOne(
-      "SELECT membership_role FROM team_memberships WHERE team_id = ? AND user_id = ?",
-      teamId,
-      userId
-    );
-    if (!membership) {
-      throw new ApiError(404, "Team member not found");
-    }
-
-    if (membership.membership_role === "LEAD" && teamLeadCount(teamId) <= 1) {
-      throw new ApiError(400, "A team must keep at least one leader");
-    }
-
-    exec("DELETE FROM team_memberships WHERE team_id = ? AND user_id = ?", teamId, userId);
-    logAudit(ctx.user.id, "REMOVE_TEAM_MEMBER", "TEAM", teamId, { userId });
-    return { team: getTeamDetailsForUser(ctx.user, teamId), message: "Team member removed" };
-  }
-);
 
 function toWaypointDto(row) {
   return {
@@ -2586,7 +895,7 @@ addRoute("GET", "/api/waypoints", { auth: true }, async (ctx) => {
 addRoute(
   "POST",
   "/api/waypoints",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => {
     assertBodyField(ctx.body, "name");
     assertBodyField(ctx.body, "latitude");
@@ -2640,7 +949,7 @@ addRoute(
 addRoute(
   "PATCH",
   "/api/waypoints/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => {
     const waypointId = parseId(ctx.params.id, "waypointId");
     const existing = assertWaypointAccess(ctx.user, waypointId);
@@ -2698,7 +1007,7 @@ addRoute(
 addRoute(
   "DELETE",
   "/api/waypoints/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => {
     const waypointId = parseId(ctx.params.id, "waypointId");
     const waypoint = assertWaypointAccess(ctx.user, waypointId);
@@ -2738,7 +1047,7 @@ addRoute("GET", "/api/source-types", { auth: true }, async () => {
   };
 });
 
-addRoute("POST", "/api/source-types", { auth: true, roles: [ROLES.ADMIN] }, async (ctx) => {
+addRoute("POST", "/api/source-types", { auth: true, roles: ADMIN_ONLY_ROLES }, async (ctx) => {
   assertBodyField(ctx.body, "code");
   assertBodyField(ctx.body, "name");
 
@@ -2771,7 +1080,7 @@ addRoute("POST", "/api/source-types", { auth: true, roles: [ROLES.ADMIN] }, asyn
   };
 });
 
-addRoute("POST", "/api/sources", { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER] }, async (ctx) => {
+addRoute("POST", "/api/sources", { auth: true, roles: SOURCE_MANAGER_ROLES }, async (ctx) => {
   const body = ctx.body;
   assertBodyField(body, "title");
 
@@ -2807,8 +1116,6 @@ addRoute("POST", "/api/sources", { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGE
 
   const teamGrants = normalizeList(body.teamGrants);
   const userGrants = normalizeList(body.userGrants);
-  const deniedUserIds = normalizeDeniedUserIds(body.deniedUserIds);
-  const roleGrants = normalizeSourceRoleGrants(body.roleGrants, true);
   const waypointId = resolveWaypointIdForSource(ctx.user, sourceType.code, body.waypointId, null);
 
   for (const grant of teamGrants) {
@@ -2821,11 +1128,6 @@ addRoute("POST", "/api/sources", { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGE
     }
   }
 
-  validateDeniedUsersAgainstTeams(
-    teamGrants.map((grant) => grant.teamId),
-    deniedUserIds,
-    ctx.user.id
-  );
   validateUserGrantsAgainstTeams(
     teamGrants.map((grant) => grant.teamId),
     userGrants,
@@ -2867,13 +1169,6 @@ addRoute("POST", "/api/sources", { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGE
       );
     }
 
-    exec(
-      `INSERT OR IGNORE INTO source_acl (source_id, subject_type, subject_id, can_view_sensitive)
-       VALUES (?, 'USER', ?, 1)`,
-      sourceId,
-      ctx.user.id
-    );
-
     for (const grant of teamGrants) {
       const team = getOne("SELECT id FROM teams WHERE id = ?", grant.teamId);
       if (!team) {
@@ -2900,40 +1195,21 @@ addRoute("POST", "/api/sources", { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGE
       }
 
       exec(
-        `INSERT OR IGNORE INTO source_acl (source_id, subject_type, subject_id, can_view_sensitive)
-         VALUES (?, 'USER', ?, ?)`,
+        `INSERT INTO source_user_access (source_id, user_id, can_view_sensitive, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(source_id, user_id) DO UPDATE SET
+           can_view_sensitive = excluded.can_view_sensitive,
+           updated_at = excluded.updated_at`,
         sourceId,
         grant.userId,
-        grant.canViewSensitive ? 1 : 0
+        grant.canViewSensitive ? 1 : 0,
+        nowIso()
       );
     }
 
-    for (const userId of deniedUserIds) {
-      exec(
-        `INSERT OR IGNORE INTO source_acl_exclusions (source_id, user_id)
-         VALUES (?, ?)`,
-        sourceId,
-        userId
-      );
-    }
-
-    for (const role of roleGrants) {
-      exec(
-        `INSERT OR IGNORE INTO source_role_acl (source_id, role)
-         VALUES (?, ?)`,
-        sourceId,
-        role
-      );
-    }
-
-    exec(
-      `INSERT INTO source_access_config (source_id, member_acl_strict, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(source_id) DO UPDATE SET member_acl_strict = excluded.member_acl_strict, updated_at = excluded.updated_at`,
-      sourceId,
-      1,
-      nowIso()
-    );
+    exec("DELETE FROM source_acl_exclusions WHERE source_id = ?", sourceId);
+    exec("DELETE FROM source_role_acl WHERE source_id = ?", sourceId);
+    exec("DELETE FROM source_access_config WHERE source_id = ?", sourceId);
 
     return getSafeSource(sourceId, true);
   });
@@ -2950,7 +1226,7 @@ addRoute("POST", "/api/sources", { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGE
 addRoute(
   "PATCH",
   "/api/sources/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => {
   const sourceId = Number(ctx.params.id);
   if (!Number.isInteger(sourceId)) {
@@ -3053,15 +1329,11 @@ addRoute(
 
   const teamGrants = normalizeList(ctx.body.teamGrants);
   const userGrants = normalizeList(ctx.body.userGrants);
-  const deniedUserIds = normalizeDeniedUserIds(ctx.body.deniedUserIds);
-  const roleGrants = ctx.body.roleGrants !== undefined ? normalizeSourceRoleGrants(ctx.body.roleGrants, false) : [];
   const updateTeamGrants = ctx.body.teamGrants !== undefined;
   const updateUserGrants = ctx.body.userGrants !== undefined;
-  const updateDeniedUserIds = ctx.body.deniedUserIds !== undefined;
-  const updateRoleGrants = ctx.body.roleGrants !== undefined;
-  const canManageGrants = [ROLES.ADMIN, ROLES.MANAGER].includes(ctx.user.role);
+  const canManageGrants = SOURCE_MANAGER_ROLES.includes(ctx.user.role);
 
-  if ((updateTeamGrants || updateUserGrants || updateDeniedUserIds || updateRoleGrants) && !canManageGrants) {
+  if ((updateTeamGrants || updateUserGrants) && !canManageGrants) {
     throw new ApiError(403, "You cannot update source access grants");
   }
 
@@ -3093,9 +1365,6 @@ addRoute(
   const effectiveTeamGrantIds = updateTeamGrants ? teamGrants.map((grant) => grant.teamId) : currentTeamGrantIds;
   if (updateUserGrants) {
     validateUserGrantsAgainstTeams(effectiveTeamGrantIds, userGrants, source.created_by);
-  }
-  if (updateDeniedUserIds) {
-    validateDeniedUsersAgainstTeams(effectiveTeamGrantIds, deniedUserIds, source.created_by);
   }
 
   let effectiveSensitiveUpdateMode = sensitiveUpdateMode;
@@ -3156,15 +1425,6 @@ addRoute(
       exec("DELETE FROM source_sensitive_data WHERE source_id = ?", sourceId);
     }
 
-    exec(
-      `INSERT INTO source_acl (source_id, subject_type, subject_id, can_view_sensitive)
-       VALUES (?, 'USER', ?, 1)
-       ON CONFLICT(source_id, subject_type, subject_id)
-       DO UPDATE SET can_view_sensitive = 1`,
-      sourceId,
-      source.created_by
-    );
-
     if (updateTeamGrants) {
       exec("DELETE FROM source_acl WHERE source_id = ? AND subject_type = 'TEAM'", sourceId);
       for (const grant of teamGrants) {
@@ -3183,78 +1443,46 @@ addRoute(
     }
 
     if (updateUserGrants) {
-      exec(
-        `DELETE FROM source_acl
-         WHERE source_id = ? AND subject_type = 'USER' AND subject_id <> ?`,
-        sourceId,
-        source.created_by
-      );
+      exec("DELETE FROM source_user_access WHERE source_id = ?", sourceId);
       for (const grant of userGrants) {
         const targetUser = getOne("SELECT id FROM users WHERE id = ?", grant.userId);
         if (!targetUser) {
           throw new ApiError(404, `User ${grant.userId} not found`);
         }
         exec(
-          `INSERT INTO source_acl (source_id, subject_type, subject_id, can_view_sensitive)
-           VALUES (?, 'USER', ?, ?)`,
+          `INSERT INTO source_user_access (source_id, user_id, can_view_sensitive, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(source_id, user_id) DO UPDATE SET
+             can_view_sensitive = excluded.can_view_sensitive,
+             updated_at = excluded.updated_at`,
           sourceId,
           grant.userId,
-          grant.canViewSensitive ? 1 : 0
+          grant.canViewSensitive ? 1 : 0,
+          nowIso()
         );
       }
     }
 
-    if (updateTeamGrants || updateDeniedUserIds) {
+    if (updateTeamGrants || updateUserGrants) {
+      exec("DELETE FROM source_acl WHERE source_id = ? AND subject_type = 'USER'", sourceId);
       exec("DELETE FROM source_acl_exclusions WHERE source_id = ?", sourceId);
-      for (const userId of deniedUserIds) {
-        exec(
-          `INSERT INTO source_acl_exclusions (source_id, user_id)
-           VALUES (?, ?)`,
-          sourceId,
-          userId
-        );
-      }
-    }
-
-    if (updateRoleGrants) {
       exec("DELETE FROM source_role_acl WHERE source_id = ?", sourceId);
-      for (const role of roleGrants) {
-        exec(
-          `INSERT INTO source_role_acl (source_id, role)
-           VALUES (?, ?)`,
-          sourceId,
-          role
-        );
-      }
-    }
-
-    if (updateTeamGrants || updateUserGrants || updateDeniedUserIds) {
-      exec(
-        `INSERT INTO source_access_config (source_id, member_acl_strict, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(source_id) DO UPDATE SET member_acl_strict = excluded.member_acl_strict, updated_at = excluded.updated_at`,
-        sourceId,
-        1,
-        nowIso()
-      );
+      exec("DELETE FROM source_access_config WHERE source_id = ?", sourceId);
     }
   });
 
   const updatedAccess = getSourceAccess(ctx.user, sourceId);
   const updated = getSafeSource(sourceId, updatedAccess.canViewSensitive || ctx.user.role === ROLES.ADMIN);
-  const grants = getAll(
-    `SELECT subject_type, subject_id, can_view_sensitive
-     FROM source_acl WHERE source_id = ?`,
+  const teamGrantsForSource = getAll(
+    `SELECT subject_id, can_view_sensitive
+     FROM source_acl WHERE source_id = ? AND subject_type = 'TEAM'`,
     sourceId
-  );
-  const deniedUserIdsForSource = getAll(
-    `SELECT user_id
-     FROM source_acl_exclusions
-     WHERE source_id = ?`,
-    sourceId
-  ).map((row) => Number(row.user_id));
-  const roleGrantsForSource = getSourceRoleGrantCodes(sourceId);
-  const memberAclStrict = getSourceMemberAclStrict(sourceId);
+  ).map((grant) => ({
+    subjectType: "TEAM",
+    subjectId: grant.subject_id,
+    canViewSensitive: Boolean(grant.can_view_sensitive),
+  }));
+  const grants = [...teamGrantsForSource, ...getSourceUserAccessGrants(sourceId)];
 
   logAudit(ctx.user.id, "UPDATE_SOURCE", "SOURCE", sourceId, {
     sourceTypeCode: nextType.code,
@@ -3264,18 +1492,11 @@ addRoute(
 
   return {
     source: updated,
-    grants: grants.map((grant) => ({
-      subjectType: grant.subject_type,
-      subjectId: grant.subject_id,
-      canViewSensitive: Boolean(grant.can_view_sensitive),
-    })),
-    deniedUserIds: deniedUserIdsForSource,
-    roleGrants: roleGrantsForSource,
-    memberAclStrict,
+    grants,
   };
 });
 
-addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER] }, async (ctx) => {
+addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: SOURCE_MANAGER_ROLES }, async (ctx) => {
   const sourceId = Number(ctx.params.id);
   const source = getOne("SELECT id, created_by FROM sources WHERE id = ?", sourceId);
   if (!source) {
@@ -3289,8 +1510,6 @@ addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: [ROLES.ADMIN, R
 
   const teamGrants = normalizeList(ctx.body.teamGrants);
   const userGrants = normalizeList(ctx.body.userGrants);
-  const deniedUserIds = normalizeDeniedUserIds(ctx.body.deniedUserIds);
-  const roleGrants = ctx.body.roleGrants !== undefined ? normalizeSourceRoleGrants(ctx.body.roleGrants, false) : [];
   const existingTeamGrantIds = getAll(
     `SELECT subject_id
      FROM source_acl
@@ -3300,11 +1519,6 @@ addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: [ROLES.ADMIN, R
   const effectiveTeamGrantIds = Array.from(
     new Set([...existingTeamGrantIds, ...teamGrants.map((grant) => Number(grant.teamId)).filter((teamId) => Number.isInteger(teamId))])
   );
-  validateDeniedUsersAgainstTeams(
-    effectiveTeamGrantIds,
-    deniedUserIds,
-    source.created_by
-  );
   validateUserGrantsAgainstTeams(
     effectiveTeamGrantIds,
     userGrants,
@@ -3312,6 +1526,8 @@ addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: [ROLES.ADMIN, R
   );
 
   withTransaction(() => {
+    exec("DELETE FROM source_user_access WHERE source_id = ?", sourceId);
+
     for (const grant of teamGrants) {
       if (!Number.isInteger(grant.teamId)) {
         throw new ApiError(400, "Each team grant needs integer teamId");
@@ -3348,46 +1564,21 @@ addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: [ROLES.ADMIN, R
       }
 
       exec(
-        `INSERT INTO source_acl (source_id, subject_type, subject_id, can_view_sensitive)
-         VALUES (?, 'USER', ?, ?)
-         ON CONFLICT(source_id, subject_type, subject_id)
+        `INSERT INTO source_user_access (source_id, user_id, can_view_sensitive, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(source_id, user_id)
          DO UPDATE SET can_view_sensitive = excluded.can_view_sensitive`,
         sourceId,
         grant.userId,
-        grant.canViewSensitive ? 1 : 0
+        grant.canViewSensitive ? 1 : 0,
+        nowIso()
       );
     }
 
+    exec("DELETE FROM source_acl WHERE source_id = ? AND subject_type = 'USER'", sourceId);
     exec("DELETE FROM source_acl_exclusions WHERE source_id = ?", sourceId);
-    for (const userId of deniedUserIds) {
-      exec(
-        `INSERT INTO source_acl_exclusions (source_id, user_id)
-         VALUES (?, ?)`,
-        sourceId,
-        userId
-      );
-    }
-
-    if (ctx.body.roleGrants !== undefined) {
-      exec("DELETE FROM source_role_acl WHERE source_id = ?", sourceId);
-      for (const role of roleGrants) {
-        exec(
-          `INSERT INTO source_role_acl (source_id, role)
-           VALUES (?, ?)`,
-          sourceId,
-          role
-        );
-      }
-    }
-
-    exec(
-      `INSERT INTO source_access_config (source_id, member_acl_strict, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(source_id) DO UPDATE SET member_acl_strict = excluded.member_acl_strict, updated_at = excluded.updated_at`,
-      sourceId,
-      1,
-      nowIso()
-    );
+    exec("DELETE FROM source_role_acl WHERE source_id = ?", sourceId);
+    exec("DELETE FROM source_access_config WHERE source_id = ?", sourceId);
   });
 
   logAudit(ctx.user.id, "UPDATE_SOURCE_GRANTS", "SOURCE", sourceId);
@@ -3461,15 +1652,10 @@ addRoute("GET", "/api/sources", { auth: true }, async (ctx) => {
      JOIN source_types st ON st.id = s.source_type_id
      JOIN users u ON u.id = s.created_by
      LEFT JOIN source_public_data spd ON spd.source_id = s.id
-     LEFT JOIN source_acl uacl
-       ON uacl.source_id = s.id AND uacl.subject_type = 'USER' AND uacl.subject_id = ?
-     LEFT JOIN source_acl tacl
-       ON tacl.source_id = s.id AND tacl.subject_type = 'TEAM'
-     LEFT JOIN team_memberships tm
-       ON tm.team_id = tacl.subject_id AND tm.user_id = ?
-     WHERE s.created_by = ? OR uacl.id IS NOT NULL OR tm.id IS NOT NULL
+     LEFT JOIN source_user_access sua
+       ON sua.source_id = s.id AND sua.user_id = ?
+     WHERE s.created_by = ? OR sua.id IS NOT NULL
      ORDER BY s.created_at DESC`,
-    ctx.user.id,
     ctx.user.id,
     ctx.user.id
   );
@@ -3507,28 +1693,21 @@ addRoute("GET", "/api/sources/:id", { auth: true }, async (ctx) => {
     throw new ApiError(404, "Source not found");
   }
 
-  const grants = getAll(
-    `SELECT subject_type, subject_id, can_view_sensitive
-     FROM source_acl WHERE source_id = ?`,
+  const teamGrants = getAll(
+    `SELECT subject_id, can_view_sensitive
+     FROM source_acl
+     WHERE source_id = ? AND subject_type = 'TEAM'`,
     sourceId
-  );
-  const deniedUserIds = getAll(
-    `SELECT user_id
-     FROM source_acl_exclusions
-     WHERE source_id = ?`,
-    sourceId
-  ).map((row) => Number(row.user_id));
+  ).map((grant) => ({
+    subjectType: "TEAM",
+    subjectId: grant.subject_id,
+    canViewSensitive: Boolean(grant.can_view_sensitive),
+  }));
+  const grants = [...teamGrants, ...getSourceUserAccessGrants(sourceId)];
 
   return {
     source,
-    grants: grants.map((grant) => ({
-      subjectType: grant.subject_type,
-      subjectId: grant.subject_id,
-      canViewSensitive: Boolean(grant.can_view_sensitive),
-    })),
-    deniedUserIds,
-    roleGrants: getSourceRoleGrantCodes(sourceId),
-    memberAclStrict: getSourceMemberAclStrict(sourceId),
+    grants,
     canViewSensitive: sourceAccess.canViewSensitive || ctx.user.role === ROLES.ADMIN,
   };
 });
@@ -3652,15 +1831,10 @@ function listSamples(user) {
        LEFT JOIN source_public_data spd ON spd.source_id = s.id
        LEFT JOIN team_memberships tm
          ON tm.team_id = ss.team_id AND tm.user_id = ?
-       LEFT JOIN source_acl uacl
-         ON uacl.source_id = s.id AND uacl.subject_type = 'USER' AND uacl.subject_id = ?
-       LEFT JOIN source_acl tacl
-         ON tacl.source_id = s.id AND tacl.subject_type = 'TEAM'
-       LEFT JOIN team_memberships tm_acl
-         ON tm_acl.team_id = tacl.subject_id AND tm_acl.user_id = ?
-       WHERE tm.id IS NOT NULL OR uacl.id IS NOT NULL OR tm_acl.id IS NOT NULL OR s.created_by = ?
+       LEFT JOIN source_user_access sua
+         ON sua.source_id = s.id AND sua.user_id = ?
+       WHERE tm.id IS NOT NULL OR sua.id IS NOT NULL OR s.created_by = ?
        ORDER BY ss.created_at DESC`,
-      user.id,
       user.id,
       user.id,
       user.id
@@ -3825,14 +1999,14 @@ function updateSample(ctx, sampleId) {
 addRoute(
   "POST",
   "/api/sources/:id/subsamples",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => createSample(ctx, Number(ctx.params.id))
 );
 
 addRoute(
   "POST",
   "/api/sources/:id/samples",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => createSample(ctx, Number(ctx.params.id))
 );
 
@@ -3843,7 +2017,7 @@ addRoute("GET", "/api/samples", { auth: true }, async (ctx) => {
 addRoute(
   "POST",
   "/api/samples",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => {
     const sourceId = Number(ctx.body.sourceId);
     if (!Number.isInteger(sourceId)) {
@@ -3857,14 +2031,14 @@ addRoute(
 addRoute(
   "PATCH",
   "/api/samples/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => updateSample(ctx, Number(ctx.params.id))
 );
 
 addRoute(
   "PATCH",
   "/api/subsamples/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => {
     const patched = updateSample(ctx, Number(ctx.params.id));
     return {
@@ -4041,7 +2215,7 @@ addRoute("GET", "/api/experiment-templates", { auth: true }, async (ctx) => {
 addRoute(
   "POST",
   "/api/experiment-templates",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST] },
+  { auth: true, roles: EXPERIMENT_EDITOR_ROLES },
   async (ctx) => {
     assertBodyField(ctx.body, "name");
     const sourceTypeCode = normalizeSourceTypeCode(ctx.body.sourceTypeCode, "OTHER");
@@ -4071,7 +2245,7 @@ addRoute(
 addRoute(
   "PATCH",
   "/api/experiment-templates/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST] },
+  { auth: true, roles: EXPERIMENT_EDITOR_ROLES },
   async (ctx) => {
     const templateId = parseId(ctx.params.id, "templateId");
     const existing = getTemplateRowById(templateId);
@@ -4119,7 +2293,7 @@ addRoute(
 addRoute(
   "DELETE",
   "/api/experiment-templates/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST] },
+  { auth: true, roles: EXPERIMENT_EDITOR_ROLES },
   async (ctx) => {
     const templateId = parseId(ctx.params.id, "templateId");
     const existing = getTemplateRowById(templateId);
@@ -4141,7 +2315,7 @@ addRoute(
 addRoute(
   "POST",
   "/api/experiments",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST] },
+  { auth: true, roles: EXPERIMENT_EDITOR_ROLES },
   async (ctx) => {
     assertBodyField(ctx.body, "name");
     const teamId = parseId(ctx.body.teamId, "teamId");
@@ -4208,7 +2382,7 @@ addRoute(
   }
 );
 
-addRoute("PATCH", "/api/experiments/:id", { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST] }, async (ctx) => {
+addRoute("PATCH", "/api/experiments/:id", { auth: true, roles: EXPERIMENT_EDITOR_ROLES }, async (ctx) => {
   const experimentId = parseId(ctx.params.id, "experimentId");
   const existing = getExperimentByIdForUser(ctx.user, experimentId);
 
@@ -4460,21 +2634,21 @@ function assignExperimentToSample(ctx, subsampleId) {
 addRoute(
   "POST",
   "/api/subsamples/:id/experiments",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST] },
+  { auth: true, roles: EXPERIMENT_EDITOR_ROLES },
   async (ctx) => assignExperimentToSample(ctx, parseId(ctx.params.id, "sampleId"))
 );
 
 addRoute(
   "POST",
   "/api/samples/:id/experiments",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST] },
+  { auth: true, roles: EXPERIMENT_EDITOR_ROLES },
   async (ctx) => assignExperimentToSample(ctx, parseId(ctx.params.id, "sampleId"))
 );
 
 addRoute(
   "PATCH",
   "/api/subsample-experiments/:id",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => {
     const assignmentId = parseId(ctx.params.id, "assignmentId");
     assertAssignmentAccess(ctx.user, assignmentId);
@@ -4493,7 +2667,7 @@ addRoute(
 addRoute(
   "POST",
   "/api/subsample-experiments/:id/results",
-  { auth: true, roles: [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN] },
+  { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => {
     const assignmentId = parseId(ctx.params.id, "assignmentId");
     const assignment = assertAssignmentAccess(ctx.user, assignmentId);
@@ -4629,238 +2803,16 @@ addRoute("GET", "/api/subsample-experiments/:id/results", { auth: true }, async 
   };
 });
 
-function buildDailySeries(rows, dateField, trailingDays = 30) {
-  const days = Math.max(7, Math.min(Number(trailingDays) || 30, 90));
-  const buckets = new Map();
-  const dates = [];
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  for (let index = days - 1; index >= 0; index -= 1) {
-    const current = new Date(today);
-    current.setDate(today.getDate() - index);
-    const key = current.toISOString().slice(0, 10);
-    buckets.set(key, 0);
-    dates.push(key);
-  }
-
-  for (const row of rows) {
-    const raw = row?.[dateField];
-    const key = typeof raw === "string" ? raw.slice(0, 10) : null;
-    if (!key || !buckets.has(key)) {
-      continue;
-    }
-    buckets.set(key, Number(buckets.get(key) || 0) + 1);
-  }
-
-  return dates.map((date) => ({
-    date,
-    count: Number(buckets.get(date) || 0),
-  }));
-}
-
-function listVisibleSourcesForDashboard(user) {
-  const rows =
-    user.role === ROLES.ADMIN
-      ? getAll(
-          `SELECT s.id, s.confidential_id, s.title, s.created_at,
-                  st.code AS source_type_code,
-                  (
-                    SELECT GROUP_CONCAT(sa.subject_id)
-                    FROM source_acl sa
-                    WHERE sa.source_id = s.id AND sa.subject_type = 'TEAM'
-                  ) AS source_team_ids
-           FROM sources s
-           JOIN source_types st ON st.id = s.source_type_id
-           ORDER BY s.created_at DESC`
-        )
-      : getAll(
-          `SELECT DISTINCT s.id, s.confidential_id, s.title, s.created_at,
-                  st.code AS source_type_code,
-                  (
-                    SELECT GROUP_CONCAT(sa.subject_id)
-                    FROM source_acl sa
-                    WHERE sa.source_id = s.id AND sa.subject_type = 'TEAM'
-                  ) AS source_team_ids
-           FROM sources s
-           JOIN source_types st ON st.id = s.source_type_id
-           LEFT JOIN source_acl uacl
-             ON uacl.source_id = s.id AND uacl.subject_type = 'USER' AND uacl.subject_id = ?
-           LEFT JOIN source_acl tacl
-             ON tacl.source_id = s.id AND tacl.subject_type = 'TEAM'
-           LEFT JOIN team_memberships tm
-             ON tm.team_id = tacl.subject_id AND tm.user_id = ?
-           WHERE s.created_by = ? OR uacl.id IS NOT NULL OR tm.id IS NOT NULL
-           ORDER BY s.created_at DESC`,
-          user.id,
-          user.id,
-          user.id
-        );
-
-  const visibleRows = user.role === ROLES.ADMIN ? rows : rows.filter((row) => getSourceAccess(user, row.id).allowed);
-  return visibleRows.map((row) => ({
-    id: row.id,
-    confidentialId: row.confidential_id,
-    title: row.title,
-    createdAt: row.created_at,
-    sourceTypeCode: row.source_type_code,
-    teamIds: parseCsvIntegers(row.source_team_ids),
-  }));
-}
-
-function listExperimentsForDashboard(user) {
-  const rows =
-    user.role === ROLES.ADMIN
-      ? getAll(
-          `SELECT e.id, e.source_type_code, e.team_id, e.name, e.created_at
-           FROM experiments e
-           ORDER BY e.created_at DESC, e.id DESC`
-        )
-      : getAll(
-          `SELECT e.id, e.source_type_code, e.team_id, e.name, e.created_at
-           FROM experiments e
-           JOIN team_memberships tm ON tm.team_id = e.team_id AND tm.user_id = ?
-           ORDER BY e.created_at DESC, e.id DESC`,
-          user.id
-        );
-
-  return rows.map((row) => ({
-    id: row.id,
-    sourceTypeCode: row.source_type_code,
-    teamId: row.team_id,
-    name: row.name,
-    createdAt: row.created_at,
-  }));
-}
-
-function listResultsForDashboard(user) {
-  const rows =
-    user.role === ROLES.ADMIN
-      ? getAll(
-          `SELECT r.id, r.recorded_at,
-                  ss.team_id,
-                  s.id AS source_id,
-                  st.code AS source_type_code
-           FROM results r
-           JOIN subsample_experiments se ON se.id = r.subsample_experiment_id
-           JOIN subsamples ss ON ss.id = se.subsample_id
-           JOIN sources s ON s.id = ss.source_id
-           JOIN source_types st ON st.id = s.source_type_id
-           ORDER BY r.recorded_at DESC, r.id DESC`
-        )
-      : getAll(
-          `SELECT DISTINCT r.id, r.recorded_at,
-                  ss.team_id,
-                  s.id AS source_id,
-                  st.code AS source_type_code
-           FROM results r
-           JOIN subsample_experiments se ON se.id = r.subsample_experiment_id
-           JOIN subsamples ss ON ss.id = se.subsample_id
-           JOIN sources s ON s.id = ss.source_id
-           JOIN source_types st ON st.id = s.source_type_id
-           LEFT JOIN team_memberships tm
-             ON tm.team_id = ss.team_id AND tm.user_id = ?
-           LEFT JOIN source_acl uacl
-             ON uacl.source_id = s.id AND uacl.subject_type = 'USER' AND uacl.subject_id = ?
-           LEFT JOIN source_acl tacl
-             ON tacl.source_id = s.id AND tacl.subject_type = 'TEAM'
-           LEFT JOIN team_memberships tm_acl
-             ON tm_acl.team_id = tacl.subject_id AND tm_acl.user_id = ?
-           WHERE tm.id IS NOT NULL OR uacl.id IS NOT NULL OR tm_acl.id IS NOT NULL OR s.created_by = ?
-           ORDER BY r.recorded_at DESC, r.id DESC`,
-          user.id,
-          user.id,
-          user.id,
-          user.id
-        );
-
-  const visibleRows = user.role === ROLES.ADMIN ? rows : rows.filter((row) => getSourceAccess(user, row.source_id).allowed);
-  return visibleRows.map((row) => ({
-    id: row.id,
-    teamId: row.team_id,
-    sourceId: row.source_id,
-    sourceTypeCode: row.source_type_code,
-    recordedAt: row.recorded_at,
-  }));
-}
-
-addRoute("GET", "/api/dashboard", { auth: true }, async (ctx) => {
-  const teamId = ctx.query.teamId ? parseId(ctx.query.teamId, "teamId") : null;
-  const sourceTypeCode = ctx.query.sourceTypeCode
-    ? normalizeSourceTypeCode(ctx.query.sourceTypeCode)
-    : null;
-
-  if (teamId !== null) {
-    assertTeamAccess(ctx.user, teamId);
-  }
-
-  const sources = listVisibleSourcesForDashboard(ctx.user).filter((source) => {
-    if (sourceTypeCode && source.sourceTypeCode !== sourceTypeCode) {
-      return false;
-    }
-    if (teamId !== null && !source.teamIds.includes(teamId)) {
-      return false;
-    }
-    return true;
-  });
-
-  const samples = listSamples(ctx.user).filter((sample) => {
-    if (sourceTypeCode && sample.sourceTypeCode !== sourceTypeCode) {
-      return false;
-    }
-    if (teamId !== null && sample.teamId !== teamId) {
-      return false;
-    }
-    return true;
-  });
-
-  const experiments = listExperimentsForDashboard(ctx.user).filter((experiment) => {
-    if (sourceTypeCode && experiment.sourceTypeCode !== sourceTypeCode) {
-      return false;
-    }
-    if (teamId !== null && experiment.teamId !== teamId) {
-      return false;
-    }
-    return true;
-  });
-
-  const results = listResultsForDashboard(ctx.user).filter((result) => {
-    if (sourceTypeCode && result.sourceTypeCode !== sourceTypeCode) {
-      return false;
-    }
-    if (teamId !== null && result.teamId !== teamId) {
-      return false;
-    }
-    return true;
-  });
-
-  return {
-    metrics: {
-      sources: sources.length,
-      samples: samples.length,
-      experiments: experiments.length,
-      results: results.length,
-    },
-    filters: {
-      teamId,
-      sourceTypeCode,
-      timelineDays: 30,
-    },
-    recentSources: sources.slice(0, 8).map((source) => ({
-      id: source.id,
-      confidentialId: source.confidentialId,
-      title: source.title,
-      sourceTypeCode: source.sourceTypeCode,
-      createdAt: source.createdAt,
-      teamIds: source.teamIds,
-    })),
-    series: {
-      sources: buildDailySeries(sources, "createdAt", 30),
-      samples: buildDailySeries(samples, "createdAt", 30),
-      experiments: buildDailySeries(experiments, "createdAt", 30),
-      results: buildDailySeries(results, "recordedAt", 30),
-    },
-  };
+registerDashboardRoutes({
+  addRoute,
+  ROLES,
+  getAll,
+  parseId,
+  parseCsvIntegers,
+  normalizeSourceTypeCode,
+  assertTeamAccess,
+  listSamples,
+  getSourceAccess,
 });
 
 const server = http.createServer(async (req, res) => {
@@ -4869,7 +2821,10 @@ const server = http.createServer(async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", allowOrigin);
   res.setHeader("Vary", "Origin");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Token, X-HTTP-Method-Override");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization, X-API-Token, X-HTTP-Method-Override, X-Backup-Name, X-Backup-Label"
+  );
 
   if (req.method === "OPTIONS") {
     res.writeHead(204);
@@ -4928,7 +2883,11 @@ const server = http.createServer(async (req, res) => {
 
     let body = {};
     if (!["GET", "HEAD"].includes(effectiveMethod)) {
-      body = await parseJsonBody(req);
+      if (route.bodyType === "raw") {
+        body = await parseRawBody(req, { maxBytes: route.maxBodyBytes });
+      } else {
+        body = await parseJsonBody(req);
+      }
     }
 
     const payload = await route.handler({
@@ -4942,7 +2901,9 @@ const server = http.createServer(async (req, res) => {
       body,
     });
 
-    sendJson(res, 200, payload ?? { ok: true });
+    if (!res.writableEnded) {
+      sendJson(res, 200, payload ?? { ok: true });
+    }
   } catch (error) {
     if (error instanceof ApiError) {
       sendJson(res, error.statusCode, { error: error.message });
@@ -4961,6 +2922,11 @@ const server = http.createServer(async (req, res) => {
 
     if (String(error?.message || "").includes("Invalid JSON payload")) {
       sendJson(res, 400, { error: "Invalid JSON payload" });
+      return;
+    }
+
+    if (String(error?.message || "").includes("Payload too large")) {
+      sendJson(res, 413, { error: "Payload too large" });
       return;
     }
 

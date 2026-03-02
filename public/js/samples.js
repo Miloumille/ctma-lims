@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import { normalizeModeCode } from "./modes.js";
 import { requireAuth, setActiveMode, showStatus, wireShell } from "./shell.js";
 import { createDataTableController } from "./table-tools.js";
 import { exportVisibleTableToCsv } from "./table-export.js";
@@ -57,22 +58,6 @@ function filteredSamples() {
   return state.samples.filter((sample) => {
     return sample.sourceTypeCode === state.mode;
   });
-}
-
-function normalizeModeCode(rawValue) {
-  const normalized = String(rawValue || "")
-    .trim()
-    .toUpperCase();
-  if (!normalized) {
-    return null;
-  }
-  if (normalized === "ANIMAL") {
-    return "MOSQ";
-  }
-  if (["PATIENT", "MOSQ", "MICRO", "ENV", "OTHER"].includes(normalized)) {
-    return normalized;
-  }
-  return null;
 }
 
 function parseOpenSampleIntent() {

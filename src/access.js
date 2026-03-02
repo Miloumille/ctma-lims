@@ -7,6 +7,10 @@ export const ROLES = {
   TECHNICIAN: "TECHNICIAN",
 };
 
+export const ADMIN_ONLY_ROLES = [ROLES.ADMIN];
+export const SOURCE_MANAGER_ROLES = [ROLES.ADMIN, ROLES.MANAGER];
+export const LAB_OPERATOR_ROLES = [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN];
+export const EXPERIMENT_EDITOR_ROLES = [ROLES.ADMIN, ROLES.MANAGER, ROLES.SCIENTIST];
 export const SOURCE_ACCESS_FILTER_ROLES = [ROLES.MANAGER, ROLES.SCIENTIST, ROLES.TECHNICIAN];
 
 export function hasAnyRole(user, roles) {
@@ -81,70 +85,22 @@ export function getSourceAccess(user, sourceId) {
     return { allowed: true, canViewSensitive: true };
   }
 
-  const exclusion = getOne(
-    "SELECT id FROM source_acl_exclusions WHERE source_id = ? AND user_id = ?",
+  const explicitUserAccess = getOne(
+    `SELECT can_view_sensitive
+     FROM source_user_access
+     WHERE source_id = ? AND user_id = ?`,
     sourceId,
     user.id
   );
-  const excluded = Boolean(exclusion);
-  if (excluded) {
+
+  if (!explicitUserAccess) {
     return { allowed: false, canViewSensitive: false };
   }
 
-  const teamAccessRows = getAll(
-    `SELECT tm.team_id, tm.membership_role
-     FROM source_acl sa
-     JOIN team_memberships tm
-       ON sa.subject_type = 'TEAM' AND sa.subject_id = tm.team_id
-     WHERE sa.source_id = ? AND tm.user_id = ?`,
-    sourceId,
-    user.id
-  );
-
-  const userAccess = getOne(
-    `SELECT MAX(can_view_sensitive) AS can_view_sensitive
-     FROM source_acl
-     WHERE source_id = ? AND subject_type = 'USER' AND subject_id = ?`,
-    sourceId,
-    user.id
-  );
-  const explicitMemberAclCount = Number(
-    getOne(
-      `SELECT COUNT(*) AS count
-       FROM source_acl
-       WHERE source_id = ? AND subject_type = 'USER' AND subject_id <> ?`,
-      sourceId,
-      source.created_by
-    )?.count || 0
-  );
-  const accessConfig = getOne(
-    `SELECT member_acl_strict
-     FROM source_access_config
-     WHERE source_id = ?`,
-    sourceId
-  );
-
-  const roleRows = getAll("SELECT role FROM source_role_acl WHERE source_id = ?", sourceId);
-  const roleFilter = new Set(
-    roleRows
-      .map((row) => String(row.role || "").trim().toUpperCase())
-      .filter((role) => SOURCE_ACCESS_FILTER_ROLES.includes(role))
-  );
-  const hasRoleFilter = roleFilter.size > 0;
-  const roleAllowed = !hasRoleFilter || roleFilter.has(user.role);
-  const hasGrantedTeam = teamAccessRows.length > 0;
-  const teamLeadAccess = teamAccessRows.some(
-    (row) => String(row.membership_role || "").toUpperCase() === "LEAD"
-  );
-  const explicitUserAccess = userAccess?.can_view_sensitive !== null && userAccess?.can_view_sensitive !== undefined;
-  const hasExplicitMemberAcl = explicitMemberAclCount > 0 || Number(accessConfig?.member_acl_strict || 0) === 1;
-  const viaTeamRule = hasGrantedTeam && (roleAllowed || teamLeadAccess);
-  const allowed = hasExplicitMemberAcl ? explicitUserAccess : viaTeamRule || explicitUserAccess;
-  const canViewSensitive =
-    allowed &&
-    (teamLeadAccess || Number(userAccess?.can_view_sensitive || 0) === 1);
-
-  return { allowed, canViewSensitive };
+  return {
+    allowed: true,
+    canViewSensitive: Number(explicitUserAccess.can_view_sensitive || 0) === 1,
+  };
 }
 
 export function getSubsampleAccess(user, subsampleId) {

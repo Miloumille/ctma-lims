@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -7,14 +7,14 @@ import { hashPassword } from "./auth.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), "data", "lims.db");
+export const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), "data", "lims.db");
 const SCHEMA_PATH = path.join(__dirname, "..", "sql", "schema.sql");
 
-export const db = initDatabase();
+export let db = initDatabase();
 
-function initDatabase() {
-  mkdirSync(path.dirname(DB_PATH), { recursive: true });
-  const database = new DatabaseSync(DB_PATH);
+function initDatabase(databasePath = DB_PATH) {
+  mkdirSync(path.dirname(databasePath), { recursive: true });
+  const database = new DatabaseSync(databasePath);
   database.exec("PRAGMA foreign_keys = ON;");
 
   const schemaSql = readFileSync(SCHEMA_PATH, "utf-8");
@@ -26,6 +26,66 @@ function initDatabase() {
   seedExampleData(database);
 
   return database;
+}
+
+function quoteSqlString(value) {
+  return String(value).replaceAll("'", "''");
+}
+
+export function createDatabaseSnapshot(targetPath) {
+  mkdirSync(path.dirname(targetPath), { recursive: true });
+  rmSync(targetPath, { force: true });
+  db.exec(`VACUUM INTO '${quoteSqlString(targetPath)}';`);
+  return targetPath;
+}
+
+export function reconnectDatabase() {
+  try {
+    db?.close?.();
+  } catch {
+    // Ignore reconnect close failures and retry a fresh open.
+  }
+  db = initDatabase(DB_PATH);
+  return db;
+}
+
+export function restoreDatabaseFromFile(sourcePath) {
+  if (!existsSync(sourcePath)) {
+    throw new Error("Backup file not found");
+  }
+
+  const restoreStamp = new Date().toISOString().replaceAll(/[:.]/g, "-");
+  const stagedPath = path.join(path.dirname(DB_PATH), `.restore-stage-${restoreStamp}.db`);
+  const rollbackPath = path.join(path.dirname(DB_PATH), `.restore-rollback-${restoreStamp}.db`);
+
+  copyFileSync(sourcePath, stagedPath);
+
+  // Upgrade the staged backup to the current schema before switching the live file.
+  const stagedDatabase = initDatabase(stagedPath);
+  stagedDatabase.close();
+
+  try {
+    db?.close?.();
+  } catch {
+    // Ignore close issues here; swap below is the source of truth.
+  }
+
+  try {
+    if (existsSync(DB_PATH)) {
+      renameSync(DB_PATH, rollbackPath);
+    }
+    renameSync(stagedPath, DB_PATH);
+    db = initDatabase(DB_PATH);
+    rmSync(rollbackPath, { force: true });
+  } catch (error) {
+    rmSync(stagedPath, { force: true });
+    rmSync(DB_PATH, { force: true });
+    if (existsSync(rollbackPath)) {
+      renameSync(rollbackPath, DB_PATH);
+    }
+    db = initDatabase(DB_PATH);
+    throw error;
+  }
 }
 
 function tableHasColumn(database, tableName, columnName) {
@@ -105,8 +165,20 @@ function runMigrations(database) {
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
     `);
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
     database.exec("CREATE INDEX IF NOT EXISTS idx_api_tokens_token_hash ON api_tokens(token_hash);");
     database.exec("CREATE INDEX IF NOT EXISTS idx_api_tokens_user_active ON api_tokens(user_id, revoked_at);");
+    database.exec("CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_hash ON password_reset_tokens(token_hash);");
+    database.exec("CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user ON password_reset_tokens(user_id, used_at);");
     database.exec(`
       CREATE TABLE IF NOT EXISTS source_acl_exclusions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -126,6 +198,18 @@ function runMigrations(database) {
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
     `);
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS source_user_access (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        can_view_sensitive INTEGER NOT NULL DEFAULT 0 CHECK (can_view_sensitive IN (0, 1)),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(source_id, user_id)
+      );
+    `);
+    database.exec("CREATE INDEX IF NOT EXISTS idx_source_user_access_source_user ON source_user_access(source_id, user_id);");
     database.exec(`
       CREATE TABLE IF NOT EXISTS source_role_acl (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -217,11 +301,36 @@ function runMigrations(database) {
 
     seedMosquitoTaxonomy(database);
     migrateLegacyMosquitoSpecies(database);
+    migrateLegacySourceUserAccess(database);
 
     database.exec("COMMIT");
   } catch (error) {
     database.exec("ROLLBACK");
     throw error;
+  }
+}
+
+function migrateLegacySourceUserAccess(database) {
+  const rows = database.prepare(
+    `SELECT sa.source_id, sa.subject_id AS user_id, sa.can_view_sensitive, s.created_by
+     FROM source_acl sa
+     JOIN sources s ON s.id = sa.source_id
+     WHERE sa.subject_type = 'USER'`
+  ).all();
+
+  const upsert = database.prepare(
+    `INSERT INTO source_user_access (source_id, user_id, can_view_sensitive, updated_at)
+     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+     ON CONFLICT(source_id, user_id) DO UPDATE SET
+       can_view_sensitive = excluded.can_view_sensitive,
+       updated_at = CURRENT_TIMESTAMP`
+  );
+
+  for (const row of rows) {
+    if (Number(row.user_id) === Number(row.created_by)) {
+      continue;
+    }
+    upsert.run(row.source_id, row.user_id, Number(row.can_view_sensitive) ? 1 : 0);
   }
 }
 

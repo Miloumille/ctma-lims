@@ -4,11 +4,14 @@
   "description": "Multi-team LIMS backend with RBAC and SQL storage",
   "type": "module",
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js",
-    "run:fresh": "sh -c 'PORT_TO_KILL=\"${PORT:-3000}\"; PIDS=\"$(lsof -ti tcp:$PORT_TO_KILL)\"; if [ -n \"$PIDS\" ]; then kill $PIDS; fi; node src/server.js'"
+    "start": "node --env-file=.env src/server.js",
+    "dev": "node --env-file=.env --watch src/server.js",
+    "run:fresh": "sh -c 'PORT_TO_KILL=\"${PORT:-3000}\"; PIDS=\"$(lsof -ti tcp:$PORT_TO_KILL)\"; if [ -n \"$PIDS\" ]; then kill $PIDS; fi; node --env-file=.env src/server.js'"
   },
   "engines": {
     "node": ">=22"
+  },
+  "dependencies": {
+    "nodemailer": "^8.0.1"
   }
 }

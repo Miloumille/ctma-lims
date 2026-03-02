@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>CTMA LIMS | Login</title>
+    <link rel="icon" type="image/png" href="/assets/brand/ctma-favicon.png" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body class="login-body">
@@ -22,6 +23,7 @@
         <div class="tab-row">
           <button id="tab-login" class="tab active">Login</button>
           <button id="tab-register" class="tab">Register</button>
+          <button id="tab-forgot" class="tab">Forgot Password</button>
         </div>
 
         <form id="login-form" class="form-grid">
@@ -62,6 +64,14 @@
             </select>
           </label>
           <button class="btn" type="submit">Create account</button>
+        </form>
+
+        <form id="forgot-form" class="form-grid hidden">
+          <label>
+            Email or username
+            <input name="identifier" required autocomplete="email" />
+          </label>
+          <button class="btn" type="submit">Send reset email</button>
         </form>
 
         <p class="hint">Bootstrap admin: <code>admin</code> / <code>admin</code></p>

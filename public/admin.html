@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>CTMA LIMS | Admin</title>
+    <link rel="icon" type="image/png" href="/assets/brand/ctma-favicon.png" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -138,10 +139,128 @@
               <div id="admin-user-teams" class="admin-team-grid"></div>
             </section>
 
+            <section class="grant-box">
+              <div class="sample-toolbar">
+                <div>
+                  <h3>Account API Keys</h3>
+                  <p class="muted">Create and revoke keys for the selected account.</p>
+                </div>
+              </div>
+              <div class="grid-2">
+                <label>
+                  Key name
+                  <input id="admin-token-name" minlength="3" maxlength="64" placeholder="Example: External connector" />
+                </label>
+                <label>
+                  Expires in days
+                  <input id="admin-token-days" type="number" min="1" max="365" value="90" />
+                </label>
+              </div>
+              <div class="actions-row">
+                <button id="admin-create-token-btn" class="btn" type="button">Create API Key</button>
+                <button id="admin-revoke-all-tokens-btn" class="btn ghost" type="button">Revoke All Keys</button>
+              </div>
+              <div id="admin-token-created" class="token-created-panel hidden"></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Prefix</th>
+                      <th>Created</th>
+                      <th>Expires</th>
+                      <th>Last Used</th>
+                      <th>Status</th>
+                      <th data-nosort="1">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="admin-user-token-list"></tbody>
+                </table>
+              </div>
+            </section>
+
             <div class="actions-row">
               <button id="admin-user-save-btn" class="btn" type="submit">Save Account</button>
             </div>
           </form>
+        </section>
+
+        <section class="panel">
+          <div class="sample-toolbar">
+            <div>
+              <h2>Database Backups</h2>
+              <p class="muted">Create, upload, download, restore, and prune full database snapshots.</p>
+            </div>
+            <div class="sample-actions">
+              <div class="search-field">
+                <span class="search-field-icon" aria-hidden="true">⌕</span>
+                <input id="admin-backup-query" placeholder="Search backups in all columns" />
+              </div>
+            </div>
+          </div>
+
+          <div class="backup-toolbar">
+            <label class="compact-field">
+              Backup label
+              <input id="admin-backup-label" maxlength="64" placeholder="Optional label" />
+            </label>
+            <button id="admin-create-backup-btn" class="btn" type="button">Create Snapshot</button>
+            <label class="compact-field">
+              Upload backup
+              <input id="admin-backup-file" type="file" accept=".db,.sqlite,.sqlite3,.bak" />
+            </label>
+            <button id="admin-upload-backup-btn" class="btn ghost" type="button">Upload Backup</button>
+          </div>
+
+          <div id="admin-live-db-meta" class="backup-meta muted"></div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th>Type</th>
+                  <th>Label</th>
+                  <th>Created</th>
+                  <th>Size</th>
+                  <th>SHA-256</th>
+                  <th data-nosort="1">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="admin-backup-list"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="sample-toolbar">
+            <div>
+              <h2>All API Keys</h2>
+            </div>
+            <div class="sample-actions">
+              <div class="search-field">
+                <span class="search-field-icon" aria-hidden="true">⌕</span>
+                <input id="admin-token-query" placeholder="Search keys in all columns" />
+              </div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Owner</th>
+                  <th>Name</th>
+                  <th>Prefix</th>
+                  <th>Created</th>
+                  <th>Expires</th>
+                  <th>Last Used</th>
+                  <th>Status</th>
+                  <th data-nosort="1">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="admin-token-list"></tbody>
+            </table>
+          </div>
         </section>
       </main>
 

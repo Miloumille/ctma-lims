@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import { canCreateTeams, isAdmin } from "./permissions.js";
 import { requireAuth, showStatus, wireShell } from "./shell.js";
 import { createDataTableController } from "./table-tools.js";
 import { exportVisibleTableToCsv } from "./table-export.js";
@@ -66,10 +67,6 @@ function formatDate(value) {
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
 }
 
-function canCreateTeam() {
-  return state.user?.role === "ADMIN";
-}
-
 function canEditTeamColor() {
   return Boolean(state.selectedTeam?.canManage);
 }
@@ -129,7 +126,7 @@ function renderTeams() {
   els.teamsList.innerHTML = rows
     .map((team) => {
       const isSelected = team.id === state.selectedTeamId;
-      const yourRole = team.membershipRole || (state.user.role === "ADMIN" ? "ADMIN" : "-");
+      const yourRole = team.membershipRole || (isAdmin(state.user) ? "ADMIN" : "-");
       return `
       <tr class="${isSelected ? "row-selected " : ""}team-accent-row" style="${getTeamColorStyle(team.id, team.colorKey)}">
         <td>${renderTeamBadge(team.id, team.name, team.colorKey)}</td>
@@ -465,7 +462,7 @@ async function refreshTeams(preferredTeamId = state.selectedTeamId) {
 }
 
 function openCreateModal() {
-  if (!canCreateTeam()) {
+  if (!canCreateTeams(state.user)) {
     return;
   }
 
@@ -773,7 +770,7 @@ function wirePageEvents() {
     }
   });
 
-  if (canCreateTeam()) {
+  if (canCreateTeams(state.user)) {
     els.addTeamBtn.classList.remove("hidden");
     els.addTeamBtn.addEventListener("click", openCreateModal);
   } else {
@@ -826,7 +823,7 @@ function wirePageEvents() {
 
   els.createForm.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!canCreateTeam()) {
+    if (!canCreateTeams(state.user)) {
       return;
     }
 

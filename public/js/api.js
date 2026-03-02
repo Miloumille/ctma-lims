@@ -107,6 +107,30 @@ export async function changePassword(currentPassword, newPassword) {
   });
 }
 
+export async function listApiTokens({ userId = null, includeRevoked = true } = {}) {
+  const params = new URLSearchParams();
+  if (includeRevoked) {
+    params.set("includeRevoked", "1");
+  }
+  if (userId !== null && userId !== undefined) {
+    params.set("userId", String(userId));
+  }
+  return api(`/api/auth/tokens${params.toString() ? `?${params.toString()}` : ""}`, { method: "GET" });
+}
+
+export async function createApiToken({ name, expiresInDays, currentPassword }) {
+  return api("/api/auth/tokens", {
+    method: "POST",
+    body: JSON.stringify({ name, expiresInDays, currentPassword }),
+  });
+}
+
+export async function revokeApiToken(tokenId) {
+  return api(`/api/auth/tokens/${tokenId}`, {
+    method: "DELETE",
+  });
+}
+
 export function toJsonOrNull(value) {
   const raw = String(value || "").trim();
   if (!raw) {

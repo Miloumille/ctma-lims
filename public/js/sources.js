@@ -1,14 +1,12 @@
 import { api } from "./api.js";
+import { createSourceAccessController } from "./sources-access.js";
+import { createSourcesTaxonomyController } from "./sources-taxonomy.js";
+import { normalizeModeCode } from "./modes.js";
+import { canCreateSources, canManageMosquitoTaxonomy, canManageSourceAccess } from "./permissions.js";
 import { requireAuth, setActiveMode, showStatus, wireShell } from "./shell.js";
 import { createDataTableController } from "./table-tools.js";
 import { exportVisibleTableToCsv } from "./table-export.js";
 import { getTeamColorStyle, renderTeamBadge } from "./team-colors.js";
-
-const SOURCE_ACCESS_ROLE_OPTIONS = [
-  { code: "MANAGER", label: "Managers" },
-  { code: "SCIENTIST", label: "Scientists" },
-  { code: "TECHNICIAN", label: "Technicians" },
-];
 
 const state = {
   mode: "PATIENT",
@@ -23,11 +21,7 @@ const state = {
   pendingOpenSourceId: null,
   sourceExperiments: [],
   currentSourceCreatorId: null,
-  deniedUserIds: new Set(),
   explicitUserGrantIds: new Set(),
-  memberAclStrict: false,
-  sensitiveUserIds: new Set(),
-  roleGrants: new Set(SOURCE_ACCESS_ROLE_OPTIONS.map((role) => role.code)),
   teamMembersByTeam: new Map(),
   loadingTeamMembers: new Set(),
   canEdit: false,
@@ -55,8 +49,6 @@ const els = {
   sourceTypeSelect: document.getElementById("source-type-select"),
   teamGrantList: document.getElementById("source-team-grants"),
   teamGrantSection: document.getElementById("source-team-grants-section"),
-  roleAccessSection: document.getElementById("source-role-access-section"),
-  roleAccessList: document.getElementById("source-role-access"),
   memberAccessSection: document.getElementById("source-member-access-section"),
   memberAccessList: document.getElementById("source-member-access"),
   waypointSection: document.getElementById("source-waypoint-section"),
@@ -75,6 +67,28 @@ const els = {
   sourceExperimentsSection: document.getElementById("source-experiments-section"),
   sourceExperimentsList: document.getElementById("source-experiments-list"),
 };
+
+const taxonomyController = createSourcesTaxonomyController({
+  state,
+  els,
+  api,
+  showStatus,
+  escapeHtml,
+  isMosqType,
+  canManageTaxonomy: () => state.canManageTaxonomy,
+  captureStructuredFieldValues: (...args) => captureStructuredFieldValues(...args),
+  rerenderStructuredFieldsPreservingValues: (...args) => rerenderStructuredFieldsPreservingValues(...args),
+});
+
+const accessController = createSourceAccessController({
+  state,
+  els,
+  api,
+  showStatus,
+  escapeHtml,
+  renderTeamBadge,
+  updateSourceModalSections: (...args) => updateSourceModalSections(...args),
+});
 
 function escapeHtml(value) {
   return String(value || "")
@@ -99,17 +113,15 @@ function currentModeLabel() {
 }
 
 function findTaxonomySpeciesById(speciesId) {
-  return state.taxonomy.find((species) => species.id === Number(speciesId)) || null;
+  return taxonomyController.findSpeciesById(speciesId);
 }
 
 function findTaxonomySpeciesByName(name) {
-  const normalized = String(name || "").trim().toLowerCase();
-  return state.taxonomy.find((species) => String(species.name || "").trim().toLowerCase() === normalized) || null;
+  return taxonomyController.findSpeciesByName(name);
 }
 
 function getTaxonomySubspecies(speciesName) {
-  const species = findTaxonomySpeciesByName(speciesName);
-  return Array.isArray(species?.subspecies) ? species.subspecies : [];
+  return taxonomyController.getSubspecies(speciesName);
 }
 
 function stripLegacyTrapField(fields) {
@@ -159,22 +171,6 @@ function filteredSources() {
   return state.sources.filter((source) => {
     return source.sourceTypeCode === state.mode;
   });
-}
-
-function normalizeModeCode(rawValue) {
-  const normalized = String(rawValue || "")
-    .trim()
-    .toUpperCase();
-  if (!normalized) {
-    return null;
-  }
-  if (normalized === "ANIMAL") {
-    return "MOSQ";
-  }
-  if (["PATIENT", "MOSQ", "MICRO", "ENV", "OTHER"].includes(normalized)) {
-    return normalized;
-  }
-  return null;
 }
 
 function parseOpenSourceIntent() {
@@ -310,48 +306,11 @@ function renderSources() {
 }
 
 function renderMosquitoSpeciesControl(scope, field) {
-  const id = `${scope}-${field.key}`;
-  const speciesOptions = state.taxonomy
-    .map((species) => `<option value="${escapeHtml(species.name)}">${escapeHtml(species.name)}</option>`)
-    .join("");
-
-  return `
-    <label>
-      ${escapeHtml(field.label)}${field.required ? " *" : ""}
-      <div class="taxonomy-input-row">
-        <select id="${id}" ${field.required ? "required" : ""}>
-          <option value="">Select species...</option>
-          ${speciesOptions}
-        </select>
-        ${
-          state.canManageTaxonomy
-            ? `<button class="icon-inline-btn" type="button" data-open-taxonomy data-taxonomy-focus="species" aria-label="Manage species">🔧</button>
-               <button class="btn tiny" type="button" data-taxonomy-create="species">+ Add</button>`
-            : ""
-        }
-      </div>
-    </label>
-  `;
+  return taxonomyController.renderSpeciesControl(scope, field);
 }
 
 function renderMosquitoSubspeciesControl(scope, field) {
-  const id = `${scope}-${field.key}`;
-  return `
-    <label>
-      ${escapeHtml(field.label)}${field.required ? " *" : ""}
-      <div class="taxonomy-input-row">
-        <select id="${id}" ${field.required ? "required" : ""}>
-          <option value="">Select subspecies...</option>
-        </select>
-        ${
-          state.canManageTaxonomy
-            ? `<button class="icon-inline-btn" type="button" data-open-taxonomy data-taxonomy-focus="subspecies" aria-label="Manage subspecies">🔧</button>
-               <button class="btn tiny" type="button" data-taxonomy-create="subspecies">+ Add</button>`
-            : ""
-        }
-      </div>
-    </label>
-  `;
+  return taxonomyController.renderSubspeciesControl(scope, field);
 }
 
 function fieldInputHtml(field, scope, typeCode) {
@@ -408,540 +367,64 @@ function renderStructuredFormFields(typeCode) {
 }
 
 function syncMosquitoTaxonomyInputs(preferredSubspecies = null) {
-  if (!isMosqType(els.sourceTypeSelect.value || state.mode)) {
-    return;
-  }
-
-  const speciesSelect = document.getElementById("public-species");
-  const subspeciesSelect = document.getElementById("public-subspecies");
-  if (!speciesSelect || !subspeciesSelect) {
-    return;
-  }
-
-  const currentSpecies = findTaxonomySpeciesByName(speciesSelect.value);
-  const selectedSpeciesName = currentSpecies?.name || "";
-  if (selectedSpeciesName && speciesSelect.value !== selectedSpeciesName) {
-    speciesSelect.value = selectedSpeciesName;
-  }
-
-  const subspeciesOptions = getTaxonomySubspecies(selectedSpeciesName);
-  const currentSubspeciesValue = preferredSubspecies !== null ? preferredSubspecies : subspeciesSelect.value;
-  const normalizedSubspecies = String(currentSubspeciesValue || "").trim().toLowerCase();
-
-  const optionRows = [`<option value="">${selectedSpeciesName ? "No subspecies" : "Select species first"}</option>`];
-  for (const subspecies of subspeciesOptions) {
-    const selected = String(subspecies.name || "").trim().toLowerCase() === normalizedSubspecies ? "selected" : "";
-    optionRows.push(`<option value="${escapeHtml(subspecies.name)}" ${selected}>${escapeHtml(subspecies.name)}</option>`);
-  }
-  subspeciesSelect.innerHTML = optionRows.join("");
-
-  if (
-    normalizedSubspecies &&
-    !subspeciesOptions.some((item) => String(item.name || "").trim().toLowerCase() === normalizedSubspecies)
-  ) {
-    subspeciesSelect.value = "";
-  }
+  taxonomyController.syncInputs(preferredSubspecies);
 }
 
 function wireTaxonomyFieldActions(typeCode) {
-  if (!isMosqType(typeCode)) {
-    return;
-  }
-
-  const speciesSelect = document.getElementById("public-species");
-  const subspeciesSelect = document.getElementById("public-subspecies");
-  if (speciesSelect) {
-    speciesSelect.addEventListener("change", () => {
-      syncMosquitoTaxonomyInputs("");
-    });
-  }
-
-  for (const button of els.publicFields.querySelectorAll("[data-open-taxonomy]")) {
-    button.addEventListener("click", () => {
-      openTaxonomyModal(button.dataset.taxonomyFocus || null);
-    });
-  }
-
-  for (const button of els.publicFields.querySelectorAll("[data-taxonomy-create]")) {
-    button.addEventListener("click", () => {
-      openTaxonomyModal(button.dataset.taxonomyCreate || null, true);
-    });
-  }
-
-  if (subspeciesSelect) {
-    subspeciesSelect.addEventListener("focus", () => {
-      syncMosquitoTaxonomyInputs();
-    });
-  }
-}
-
-function setActiveTaxonomySpecies(speciesId) {
-  const species = findTaxonomySpeciesById(speciesId);
-  state.activeTaxonomySpeciesId = species ? species.id : state.taxonomy[0]?.id || null;
-}
-
-function resetTaxonomyEditors() {
-  state.editingTaxonomySpeciesId = null;
-  state.editingTaxonomySubspeciesId = null;
-  if (els.taxonomySpeciesInput) {
-    els.taxonomySpeciesInput.value = "";
-  }
-  if (els.taxonomySubspeciesInput) {
-    els.taxonomySubspeciesInput.value = "";
-  }
-  if (els.taxonomySpeciesSubmit) {
-    els.taxonomySpeciesSubmit.textContent = "Add Species";
-  }
-  if (els.taxonomySubspeciesSubmit) {
-    els.taxonomySubspeciesSubmit.textContent = "Add Subspecies";
-  }
-}
-
-function renderTaxonomyManager() {
-  if (!els.taxonomySpeciesList || !els.taxonomySubspeciesList) {
-    return;
-  }
-
-  setActiveTaxonomySpecies(state.activeTaxonomySpeciesId);
-  const activeSpecies = findTaxonomySpeciesById(state.activeTaxonomySpeciesId);
-  const speciesRows = state.taxonomy.length
-    ? state.taxonomy
-        .map((species) => {
-          const isActive = species.id === state.activeTaxonomySpeciesId;
-          return `
-            <div class="taxonomy-list-row${isActive ? " is-active" : ""}">
-              <button class="taxonomy-list-main" type="button" data-taxonomy-select-species="${species.id}">
-                <strong>${escapeHtml(species.name)}</strong>
-                <span class="muted">${species.subspecies?.length || 0} subspecies</span>
-              </button>
-              ${
-                state.canManageTaxonomy
-                  ? `<div class="taxonomy-list-actions">
-                      <button class="btn tiny" type="button" data-taxonomy-edit-species="${species.id}">Edit</button>
-                      <button class="btn tiny ghost" type="button" data-taxonomy-delete-species="${species.id}">Delete</button>
-                    </div>`
-                  : ""
-              }
-            </div>
-          `;
-        })
-        .join("")
-    : `<p class="muted">No species yet.</p>`;
-
-  els.taxonomySpeciesList.innerHTML = speciesRows;
-  els.taxonomySubspeciesLabel.textContent = activeSpecies
-    ? `Subspecies for ${activeSpecies.name}`
-    : "Subspecies";
-
-  const subspeciesRows = activeSpecies?.subspecies?.length
-    ? activeSpecies.subspecies
-        .map(
-          (subspecies) => `
-            <div class="taxonomy-list-row">
-              <div class="taxonomy-list-main is-static">
-                <strong>${escapeHtml(subspecies.name)}</strong>
-              </div>
-              ${
-                state.canManageTaxonomy
-                  ? `<div class="taxonomy-list-actions">
-                      <button class="btn tiny" type="button" data-taxonomy-edit-subspecies="${subspecies.id}">Edit</button>
-                      <button class="btn tiny ghost" type="button" data-taxonomy-delete-subspecies="${subspecies.id}">Delete</button>
-                    </div>`
-                  : ""
-              }
-            </div>
-          `
-        )
-        .join("")
-    : `<p class="muted">${activeSpecies ? "No subspecies for this species yet." : "Select a species first."}</p>`;
-  els.taxonomySubspeciesList.innerHTML = subspeciesRows;
-
-  for (const button of els.taxonomySpeciesList.querySelectorAll("[data-taxonomy-select-species]")) {
-    button.addEventListener("click", () => {
-      setActiveTaxonomySpecies(Number(button.dataset.taxonomySelectSpecies));
-      state.editingTaxonomySubspeciesId = null;
-      if (els.taxonomySubspeciesInput) {
-        els.taxonomySubspeciesInput.value = "";
-      }
-      if (els.taxonomySubspeciesSubmit) {
-        els.taxonomySubspeciesSubmit.textContent = "Add Subspecies";
-      }
-      renderTaxonomyManager();
-    });
-  }
-
-  for (const button of els.taxonomySpeciesList.querySelectorAll("[data-taxonomy-edit-species]")) {
-    button.addEventListener("click", () => {
-      const species = findTaxonomySpeciesById(Number(button.dataset.taxonomyEditSpecies));
-      if (!species) {
-        return;
-      }
-      setActiveTaxonomySpecies(species.id);
-      state.editingTaxonomySpeciesId = species.id;
-      els.taxonomySpeciesInput.value = species.name;
-      els.taxonomySpeciesSubmit.textContent = "Save Species";
-      renderTaxonomyManager();
-    });
-  }
-
-  for (const button of els.taxonomySpeciesList.querySelectorAll("[data-taxonomy-delete-species]")) {
-    button.addEventListener("click", async () => {
-      await deleteTaxonomySpecies(Number(button.dataset.taxonomyDeleteSpecies));
-    });
-  }
-
-  for (const button of els.taxonomySubspeciesList.querySelectorAll("[data-taxonomy-edit-subspecies]")) {
-    button.addEventListener("click", () => {
-      const active = findTaxonomySpeciesById(state.activeTaxonomySpeciesId);
-      const subspecies = active?.subspecies?.find((item) => item.id === Number(button.dataset.taxonomyEditSubspecies));
-      if (!subspecies) {
-        return;
-      }
-      state.editingTaxonomySubspeciesId = subspecies.id;
-      els.taxonomySubspeciesInput.value = subspecies.name;
-      els.taxonomySubspeciesSubmit.textContent = "Save Subspecies";
-    });
-  }
-
-  for (const button of els.taxonomySubspeciesList.querySelectorAll("[data-taxonomy-delete-subspecies]")) {
-    button.addEventListener("click", async () => {
-      await deleteTaxonomySubspecies(Number(button.dataset.taxonomyDeleteSubspecies));
-    });
-  }
+  taxonomyController.wireFieldActions(typeCode);
 }
 
 async function refreshTaxonomy() {
-  const payload = await api("/api/mosquito-taxonomy", { method: "GET" });
-  state.taxonomy = Array.isArray(payload.species) ? payload.species : [];
-  if (!findTaxonomySpeciesById(state.activeTaxonomySpeciesId)) {
-    state.activeTaxonomySpeciesId = state.taxonomy[0]?.id || null;
-  }
+  await taxonomyController.refresh();
 }
 
 function openTaxonomyModal(focus = null, createIntent = false) {
-  if (!state.canManageTaxonomy) {
-    return;
-  }
-
-  const activeFormSpecies = findTaxonomySpeciesByName(document.getElementById("public-species")?.value);
-  if (activeFormSpecies) {
-    state.activeTaxonomySpeciesId = activeFormSpecies.id;
-  }
-
-  resetTaxonomyEditors();
-  renderTaxonomyManager();
-  els.taxonomyModal.classList.add("show");
-
-  if (focus === "subspecies" && !state.activeTaxonomySpeciesId && state.taxonomy.length) {
-    state.activeTaxonomySpeciesId = state.taxonomy[0].id;
-    renderTaxonomyManager();
-  }
-
-  if (createIntent && focus === "species") {
-    els.taxonomySpeciesInput.focus();
-  } else if (createIntent && focus === "subspecies") {
-    els.taxonomySubspeciesInput.focus();
-  }
+  taxonomyController.openModal(focus, createIntent);
 }
 
 function closeTaxonomyModal() {
-  els.taxonomyModal.classList.remove("show");
-  resetTaxonomyEditors();
+  taxonomyController.closeModal();
 }
 
 async function saveTaxonomySpecies() {
-  const name = String(els.taxonomySpeciesInput.value || "").trim();
-  if (!name) {
-    showStatus("Species name is required", true);
-    return;
-  }
-
-  if (state.editingTaxonomySpeciesId) {
-    await api(`/api/mosquito-taxonomy/species/${state.editingTaxonomySpeciesId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ name }),
-    });
-    showStatus("Species updated");
-  } else {
-    await api("/api/mosquito-taxonomy/species", {
-      method: "POST",
-      body: JSON.stringify({ name }),
-    });
-    showStatus("Species added");
-  }
-
-  const currentValues = captureStructuredFieldValues(els.sourceTypeSelect.value || state.mode);
-  await refreshTaxonomy();
-  const selected = findTaxonomySpeciesByName(name) || findTaxonomySpeciesByName(currentValues.species);
-  state.activeTaxonomySpeciesId = selected?.id || state.activeTaxonomySpeciesId;
-  resetTaxonomyEditors();
-  renderTaxonomyManager();
-  rerenderStructuredFieldsPreservingValues({
-    ...currentValues,
-    species: selected?.name || currentValues.species || "",
-  });
+  await taxonomyController.saveSpecies();
 }
 
 async function saveTaxonomySubspecies() {
-  const species = findTaxonomySpeciesById(state.activeTaxonomySpeciesId);
-  if (!species) {
-    showStatus("Select a species first", true);
-    return;
-  }
-
-  const name = String(els.taxonomySubspeciesInput.value || "").trim();
-  if (!name) {
-    showStatus("Subspecies name is required", true);
-    return;
-  }
-
-  if (state.editingTaxonomySubspeciesId) {
-    await api(`/api/mosquito-taxonomy/subspecies/${state.editingTaxonomySubspeciesId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ name }),
-    });
-    showStatus("Subspecies updated");
-  } else {
-    await api(`/api/mosquito-taxonomy/species/${species.id}/subspecies`, {
-      method: "POST",
-      body: JSON.stringify({ name }),
-    });
-    showStatus("Subspecies added");
-  }
-
-  const currentValues = captureStructuredFieldValues(els.sourceTypeSelect.value || state.mode);
-  await refreshTaxonomy();
-  state.activeTaxonomySpeciesId = species.id;
-  resetTaxonomyEditors();
-  renderTaxonomyManager();
-  rerenderStructuredFieldsPreservingValues({
-    ...currentValues,
-    species: currentValues.species || species.name,
-    subspecies: name,
-  });
+  await taxonomyController.saveSubspecies();
 }
 
 async function deleteTaxonomySpecies(speciesId) {
-  const species = findTaxonomySpeciesById(speciesId);
-  if (!species || !window.confirm(`Delete species "${species.name}"?`)) {
-    return;
-  }
-
-  await api(`/api/mosquito-taxonomy/species/${speciesId}`, { method: "DELETE" });
-  showStatus("Species deleted");
-  const currentValues = captureStructuredFieldValues(els.sourceTypeSelect.value || state.mode);
-  await refreshTaxonomy();
-  const deletingSelectedSpecies =
-    String(currentValues.species || "").trim().toLowerCase() === String(species.name).trim().toLowerCase();
-  rerenderStructuredFieldsPreservingValues({
-    ...currentValues,
-    species: deletingSelectedSpecies ? "" : currentValues.species || "",
-    subspecies: deletingSelectedSpecies ? "" : currentValues.subspecies || "",
-  });
-  renderTaxonomyManager();
+  await taxonomyController.deleteSpecies(speciesId);
 }
 
 async function deleteTaxonomySubspecies(subspeciesId) {
-  const activeSpecies = findTaxonomySpeciesById(state.activeTaxonomySpeciesId);
-  const subspecies = activeSpecies?.subspecies?.find((item) => item.id === subspeciesId);
-  if (!subspecies || !window.confirm(`Delete subspecies "${subspecies.name}"?`)) {
-    return;
-  }
-
-  await api(`/api/mosquito-taxonomy/subspecies/${subspeciesId}`, { method: "DELETE" });
-  showStatus("Subspecies deleted");
-  const currentValues = captureStructuredFieldValues(els.sourceTypeSelect.value || state.mode);
-  await refreshTaxonomy();
-  renderTaxonomyManager();
-  rerenderStructuredFieldsPreservingValues({
-    ...currentValues,
-    species: currentValues.species || activeSpecies?.name || "",
-    subspecies:
-      String(currentValues.subspecies || "").trim().toLowerCase() === String(subspecies.name).trim().toLowerCase()
-        ? ""
-        : currentValues.subspecies || "",
-  });
+  await taxonomyController.deleteSubspecies(subspeciesId);
 }
 
 function renderWaypointOptions(selectedWaypointId = null) {
-  const options = [`<option value="">No waypoint</option>`];
-  for (const waypoint of state.waypoints) {
-    const selected = waypoint.id === selectedWaypointId ? "selected" : "";
-    const teamLabel = waypoint.teamName ? ` (${waypoint.teamName})` : "";
-    options.push(`<option value="${waypoint.id}" ${selected}>${escapeHtml(waypoint.name)}${escapeHtml(teamLabel)}</option>`);
-  }
-  els.waypointSelect.innerHTML = options.join("");
+  accessController.renderWaypointOptions(selectedWaypointId);
 }
 
 function selectedTeamIds() {
-  return Array.from(els.teamGrantList.querySelectorAll("[data-team-enabled]"))
-    .filter((input) => input.checked)
-    .map((input) => Number(input.value))
-    .filter((teamId) => Number.isInteger(teamId) && teamId > 0);
-}
-
-function selectedRoleCodes() {
-  return Array.from(els.roleAccessList.querySelectorAll("[data-role-enabled]"))
-    .filter((input) => input.checked)
-    .map((input) => String(input.value || "").trim().toUpperCase())
-    .filter(Boolean);
+  return accessController.selectedTeamIds();
 }
 
 async function ensureTeamMembersLoaded(teamId) {
-  if (!Number.isInteger(teamId) || teamId <= 0 || state.teamMembersByTeam.has(teamId) || state.loadingTeamMembers.has(teamId)) {
-    return;
-  }
-  state.loadingTeamMembers.add(teamId);
-  try {
-    const payload = await api(`/api/teams/${teamId}`, { method: "GET" });
-    state.teamMembersByTeam.set(teamId, Array.isArray(payload.team?.members) ? payload.team.members : []);
-  } finally {
-    state.loadingTeamMembers.delete(teamId);
-  }
+  await accessController.ensureTeamMembersLoaded(teamId);
 }
 
 async function hydrateSelectedTeamMembers() {
-  const teamIds = selectedTeamIds();
-  await Promise.all(teamIds.map((teamId) => ensureTeamMembersLoaded(teamId)));
+  await accessController.hydrateSelectedTeamMembers();
 }
 
 function renderMemberAccess() {
-  if (!state.canManageGrants) {
-    els.memberAccessSection?.classList.add("hidden");
-    return;
-  }
-
-  const teamIds = selectedTeamIds();
-  els.memberAccessSection?.classList.toggle("hidden", !teamIds.length);
-  if (!teamIds.length) {
-    els.memberAccessList.innerHTML = `<p class="muted">Select one or more teams to manage who can access this source.</p>`;
-    return;
-  }
-
-  els.memberAccessList.innerHTML = teamIds
-    .map((teamId) => {
-      const team = state.teams.find((item) => item.id === teamId);
-      const members = state.teamMembersByTeam.get(teamId);
-      if (!members) {
-        return `
-          <section class="member-access-team">
-            <div class="member-access-team-head">
-              ${renderTeamBadge(teamId, team?.name || `Team ${teamId}`)}
-            </div>
-            <p class="muted">Loading team members...</p>
-          </section>
-        `;
-      }
-
-      if (!members.length) {
-        return `
-          <section class="member-access-team">
-            <div class="member-access-team-head">
-              ${renderTeamBadge(teamId, team?.name || `Team ${teamId}`)}
-            </div>
-            <p class="muted">No members in this team.</p>
-          </section>
-        `;
-      }
-
-      const rows = members
-        .map((member) => {
-          const user = member.user || {};
-          const userId = Number(member.userId);
-          const forcedAccess = userId === state.currentSourceCreatorId;
-          const isLead = String(member.membershipRole || "").toUpperCase() === "LEAD";
-          const roleCode = String(user.role || "").trim().toUpperCase();
-          const roleAllowed = state.roleGrants.has(roleCode);
-          const hasExplicitMemberAcl = state.memberAclStrict || state.explicitUserGrantIds.size > 0;
-          const disabledByRole = !forcedAccess && !isLead && !roleAllowed;
-          const checked = forcedAccess
-            ? true
-            : state.deniedUserIds.has(userId)
-              ? false
-              : hasExplicitMemberAcl
-                ? state.explicitUserGrantIds.has(userId)
-                : !disabledByRole;
-          return `
-            <label class="member-access-row${disabledByRole && !checked ? " is-disabled" : ""}">
-              <input
-                type="checkbox"
-                data-member-access
-                data-team-id="${teamId}"
-                data-membership-role="${escapeHtml(member.membershipRole)}"
-                data-platform-role="${escapeHtml(roleCode)}"
-                value="${userId}"
-                ${checked ? "checked" : ""}
-                ${forcedAccess ? "disabled" : ""}
-              />
-              <span class="member-access-main">
-                <strong>${escapeHtml(user.fullName || user.username || `User #${userId}`)}</strong>
-                <span class="muted">@${escapeHtml(user.username || String(userId))}</span>
-              </span>
-              <span class="member-access-meta muted">${escapeHtml(member.membershipRole)} • ${escapeHtml(
-                user.role || "-"
-              )}${disabledByRole && !checked ? " • role filtered" : checked && disabledByRole ? " • explicit exception" : ""}</span>
-            </label>
-          `;
-        })
-        .join("");
-
-      return `
-        <section class="member-access-team">
-          <div class="member-access-team-head">
-            ${renderTeamBadge(teamId, team?.name || `Team ${teamId}`)}
-          </div>
-          <div class="member-access-list">${rows}</div>
-        </section>
-      `;
-    })
-    .join("");
-
-  for (const checkbox of els.memberAccessList.querySelectorAll("[data-member-access]")) {
-    checkbox.addEventListener("change", () => {
-      syncDeniedUsersFromDom(true);
-    });
-  }
-}
-
-function renderRoleAccess() {
-  if (!state.canManageGrants) {
-    els.roleAccessSection?.classList.add("hidden");
-    return;
-  }
-
-  const teamIds = selectedTeamIds();
-  els.roleAccessSection?.classList.toggle("hidden", !teamIds.length);
-  if (!teamIds.length) {
-    els.roleAccessList.innerHTML = "";
-    return;
-  }
-
-  els.roleAccessList.innerHTML = SOURCE_ACCESS_ROLE_OPTIONS.map((role) => {
-    const checked = state.roleGrants.has(role.code);
-    return `
-      <label class="role-access-card">
-        <input type="checkbox" data-role-enabled value="${role.code}" ${checked ? "checked" : ""} />
-        <span class="role-access-text">
-          <strong>${escapeHtml(role.label)}</strong>
-          <span class="muted">${escapeHtml(role.code)}</span>
-        </span>
-      </label>
-    `;
-  }).join("");
-
-  for (const checkbox of els.roleAccessList.querySelectorAll("[data-role-enabled]")) {
-    checkbox.addEventListener("change", () => {
-      syncDeniedUsersFromDom(false);
-      state.roleGrants = new Set(selectedRoleCodes());
-      renderMemberAccess();
-    });
-  }
+  accessController.renderMemberAccess();
 }
 
 function updateSourceModalSections(typeCode = els.sourceTypeSelect.value || state.mode) {
   els.teamGrantSection?.classList.toggle("hidden", !state.canManageGrants);
   const selectedTeams = selectedTeamIds();
-  els.roleAccessSection?.classList.toggle("hidden", !state.canManageGrants || !selectedTeams.length);
   els.memberAccessSection?.classList.toggle("hidden", !state.canManageGrants || !selectedTeams.length);
   const showWaypoint = isMosqType(typeCode);
   els.waypointSection?.classList.toggle("hidden", !showWaypoint);
@@ -1027,115 +510,31 @@ function rerenderStructuredFieldsPreservingValues(nextValues = {}) {
 }
 
 function renderTeamGrants() {
-  if (!state.teams.length) {
-    els.teamGrantList.innerHTML = `<p class="muted">No teams available.</p>`;
-    renderRoleAccess();
-    renderMemberAccess();
-    return;
-  }
-
-  els.teamGrantList.innerHTML = state.teams
-    .map(
-      (team) => `
-      <label class="grant-row">
-        <input data-team-enabled type="checkbox" value="${team.id}" />
-        <span>${renderTeamBadge(team.id, team.name)}</span>
-      </label>
-    `
-    )
-    .join("");
-
-  for (const checkbox of els.teamGrantList.querySelectorAll("[data-team-enabled]")) {
-    checkbox.addEventListener("change", async () => {
-      syncDeniedUsersFromDom(false);
-      if (checkbox.checked) {
-        try {
-          await ensureTeamMembersLoaded(Number(checkbox.value));
-        } catch (error) {
-          checkbox.checked = false;
-          showStatus(error.message, true);
-        }
-      }
-      renderRoleAccess();
-      renderMemberAccess();
-      updateSourceModalSections();
-    });
-  }
-
-  renderRoleAccess();
-  renderMemberAccess();
+  accessController.renderTeamGrants();
 }
 
 function resetTeamGrants() {
-  for (const input of els.teamGrantList.querySelectorAll("[data-team-enabled]")) {
-    input.checked = false;
-  }
-  renderRoleAccess();
-  renderMemberAccess();
+  accessController.resetTeamGrants();
 }
 
 function applyTeamGrants(grants) {
-  resetTeamGrants();
-
-  for (const grant of grants || []) {
-    if (grant.subjectType !== "TEAM") {
-      continue;
-    }
-
-    const enabled = els.teamGrantList.querySelector(`[data-team-enabled][value="${grant.subjectId}"]`);
-    if (!enabled) {
-      continue;
-    }
-
-    enabled.checked = true;
-  }
-
-  renderRoleAccess();
-  renderMemberAccess();
+  accessController.applyTeamGrants(grants);
 }
 
 function collectTeamGrants() {
-  return Array.from(els.teamGrantList.querySelectorAll("[data-team-enabled]"))
-    .filter((input) => input.checked)
-    .map((input) => ({
-      teamId: Number(input.value),
-      canViewSensitive: false,
-    }));
+  return accessController.collectTeamGrants();
 }
 
-function collectRoleGrants() {
-  return selectedRoleCodes();
+function syncExplicitUsersFromDom() {
+  accessController.syncExplicitUsersFromDom();
 }
 
-function collectDeniedUserIds() {
-  return Array.from(els.memberAccessList.querySelectorAll("[data-member-access]"))
-    .filter((input) => !input.checked && !input.disabled)
-    .map((input) => Number(input.value))
-    .filter((userId) => Number.isInteger(userId) && userId > 0);
+function collectAllowedUserGrants() {
+  return accessController.collectAllowedUserGrants();
 }
 
-function syncDeniedUsersFromDom(markStrict = false) {
-  state.deniedUserIds = new Set(collectDeniedUserIds());
-  state.explicitUserGrantIds = new Set(
-    collectSensitiveUserGrants()
-      .map((grant) => Number(grant.userId))
-      .filter((userId) => Number.isInteger(userId) && userId > 0)
-  );
-  if (markStrict) {
-    state.memberAclStrict = true;
-  }
-}
-
-function collectSensitiveUserGrants() {
-  const seen = new Set();
-  return Array.from(els.memberAccessList.querySelectorAll("[data-member-access]"))
-    .filter((input) => input.checked && !input.disabled)
-    .map((input) => Number(input.value))
-    .filter((userId) => Number.isInteger(userId) && userId > 0 && !seen.has(userId) && seen.add(userId))
-    .map((userId) => ({
-      userId,
-      canViewSensitive: false,
-    }));
+function applyMemberBulkAction(action) {
+  accessController.applyMemberBulkAction(action);
 }
 
 function fillStructuredFields(typeCode, publicData) {
@@ -1163,11 +562,7 @@ function openCreateModal() {
   state.editingSourceTypeCode = null;
   state.sourceExperiments = [];
   state.currentSourceCreatorId = state.user?.id || null;
-  state.deniedUserIds = new Set();
   state.explicitUserGrantIds = new Set();
-  state.memberAclStrict = false;
-  state.sensitiveUserIds = new Set();
-  state.roleGrants = new Set(SOURCE_ACCESS_ROLE_OPTIONS.map((role) => role.code));
   els.modalTitle.textContent = `Create Source In Mode: ${currentModeLabel()}`;
   els.submitButton.textContent = "Create source";
   els.form.reset();
@@ -1195,19 +590,11 @@ async function openEditModal(sourceId) {
     state.editingSourceTypeCode = source.sourceType.code;
     state.sourceExperiments = sourceExperiments;
     state.currentSourceCreatorId = source.createdBy?.id || state.user?.id || null;
-    state.deniedUserIds = new Set((payload.deniedUserIds || []).map((userId) => Number(userId)).filter((userId) => Number.isInteger(userId)));
     state.explicitUserGrantIds = new Set(
       (grants || [])
         .filter((grant) => grant.subjectType === "USER")
         .map((grant) => Number(grant.subjectId))
         .filter((userId) => Number.isInteger(userId) && userId > 0 && userId !== source.createdBy?.id)
-    );
-    state.memberAclStrict = Boolean(payload.memberAclStrict);
-    state.sensitiveUserIds = new Set();
-    state.roleGrants = new Set(
-      (payload.roleGrants || SOURCE_ACCESS_ROLE_OPTIONS.map((role) => role.code))
-        .map((role) => String(role || "").trim().toUpperCase())
-        .filter(Boolean)
     );
     els.modalTitle.textContent = `Edit Source #${source.id}`;
     els.submitButton.textContent = "Save changes";
@@ -1217,7 +604,6 @@ async function openEditModal(sourceId) {
     renderWaypointOptions(source.waypointId || null);
     renderTeamGrants();
     applyTeamGrants(grants);
-    renderRoleAccess();
     await hydrateSelectedTeamMembers();
     renderMemberAccess();
     updateSourceModalSections(source.sourceType.code);
@@ -1242,11 +628,7 @@ function closeModal() {
   state.editingSourceTypeCode = null;
   state.sourceExperiments = [];
   state.currentSourceCreatorId = state.user?.id || null;
-  state.deniedUserIds = new Set();
   state.explicitUserGrantIds = new Set();
-  state.memberAclStrict = false;
-  state.sensitiveUserIds = new Set();
-  state.roleGrants = new Set(SOURCE_ACCESS_ROLE_OPTIONS.map((role) => role.code));
   els.modalTitle.textContent = `Create Source In Mode: ${currentModeLabel()}`;
   els.submitButton.textContent = "Create source";
   els.sourceTypeSelect.value = state.mode;
@@ -1310,9 +692,9 @@ async function init() {
   parseOpenSourceIntent();
 
   state.canEdit = true;
-  state.canCreate = ["ADMIN", "MANAGER"].includes(state.user.role);
-  state.canManageGrants = ["ADMIN", "MANAGER"].includes(state.user.role);
-  state.canManageTaxonomy = ["ADMIN", "MANAGER"].includes(state.user.role);
+  state.canCreate = canCreateSources(state.user);
+  state.canManageGrants = canManageSourceAccess(state.user);
+  state.canManageTaxonomy = canManageMosquitoTaxonomy(state.user);
   if (!state.canCreate) {
     els.addButton.classList.add("hidden");
   }
@@ -1429,9 +811,7 @@ async function init() {
 
       if (state.canManageGrants) {
         payload.teamGrants = collectTeamGrants();
-        payload.roleGrants = collectRoleGrants();
-        payload.userGrants = collectSensitiveUserGrants();
-        payload.deniedUserIds = collectDeniedUserIds();
+        payload.userGrants = collectAllowedUserGrants();
       }
 
       if (state.editingSourceId) {

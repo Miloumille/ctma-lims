@@ -2,8 +2,10 @@ import { api, currentUser, login, setToken } from "./api.js";
 
 const loginTab = document.getElementById("tab-login");
 const registerTab = document.getElementById("tab-register");
+const forgotTab = document.getElementById("tab-forgot");
 const loginForm = document.getElementById("login-form");
 const registerForm = document.getElementById("register-form");
+const forgotForm = document.getElementById("forgot-form");
 const status = document.getElementById("status");
 
 function setStatus(message, isError = false) {
@@ -11,11 +13,13 @@ function setStatus(message, isError = false) {
   status.classList.toggle("error", Boolean(isError));
 }
 
-function showLoginMode(showLogin) {
-  loginForm.classList.toggle("hidden", !showLogin);
-  registerForm.classList.toggle("hidden", showLogin);
-  loginTab.classList.toggle("active", showLogin);
-  registerTab.classList.toggle("active", !showLogin);
+function showMode(mode) {
+  loginForm.classList.toggle("hidden", mode !== "login");
+  registerForm.classList.toggle("hidden", mode !== "register");
+  forgotForm.classList.toggle("hidden", mode !== "forgot");
+  loginTab.classList.toggle("active", mode === "login");
+  registerTab.classList.toggle("active", mode === "register");
+  forgotTab.classList.toggle("active", mode === "forgot");
 }
 
 async function tryExistingSession() {
@@ -27,8 +31,9 @@ async function tryExistingSession() {
   }
 }
 
-loginTab.addEventListener("click", () => showLoginMode(true));
-registerTab.addEventListener("click", () => showLoginMode(false));
+loginTab.addEventListener("click", () => showMode("login"));
+registerTab.addEventListener("click", () => showMode("register"));
+forgotTab.addEventListener("click", () => showMode("forgot"));
 
 loginForm.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -60,12 +65,30 @@ registerForm.addEventListener("submit", async (event) => {
     });
 
     registerForm.reset();
-    showLoginMode(true);
+    showMode("login");
     setStatus("Account created. Wait for admin approval.");
   } catch (error) {
     setStatus(error.message, true);
   }
 });
 
-showLoginMode(true);
+forgotForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formData = new FormData(forgotForm);
+
+  try {
+    const payload = await api("/api/auth/forgot-password", {
+      method: "POST",
+      body: JSON.stringify({
+        identifier: formData.get("identifier"),
+      }),
+    });
+    forgotForm.reset();
+    setStatus(payload.message || "If the account exists, a reset email has been sent.");
+  } catch (error) {
+    setStatus(error.message, true);
+  }
+});
+
+showMode("login");
 tryExistingSession();
