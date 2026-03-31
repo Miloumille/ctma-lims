@@ -147,6 +147,14 @@ function formatValue(value, field) {
     return "-";
   }
 
+  if (field?.type === "source") {
+    const linkedSource = state.sources.find((source) => source.id === Number(value));
+    if (!linkedSource) {
+      return `#${value}`;
+    }
+    return `${linkedSource.confidentialId || `#${linkedSource.id}`} • ${linkedSource.title || "Untitled"} • ${linkedSource.sourceTypeCode}`;
+  }
+
   if (field?.type === "date") {
     const date = new Date(String(value));
     return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleDateString();
@@ -342,6 +350,26 @@ function fieldInputHtml(field, scope, typeCode) {
       <label>
         ${escapeHtml(field.label)}${field.required ? " *" : ""}
         <textarea id="${id}" ${required}></textarea>
+      </label>
+    `;
+  }
+
+  if (field.type === "source") {
+    const options = state.sources
+      .filter((source) => source.id !== state.editingSourceId)
+      .map((source) => {
+        const label = `${source.confidentialId || `#${source.id}`} • ${source.title || "Untitled"} • ${source.sourceTypeCode}`;
+        return `<option value="${source.id}">${escapeHtml(label)}</option>`;
+      })
+      .join("");
+
+    return `
+      <label>
+        ${escapeHtml(field.label)}${field.required ? " *" : ""}
+        <select id="${id}" ${required}>
+          <option value="">Select source...</option>
+          ${options}
+        </select>
       </label>
     `;
   }

@@ -97,7 +97,8 @@ const SOURCE_TYPE_STRUCTURES = {
       },
       { key: "organism_name", label: "Organism Name", type: "text", required: true },
       { key: "strain_or_isolate", label: "Strain / Isolate", type: "text", required: true },
-      { key: "matrix", label: "Matrix", type: "text", required: true },
+      { key: "matrix", label: "Matrix", type: "text", required: false },
+      { key: "matrix_source_id", label: "Linked Source", type: "source", required: false },
       {
         key: "biosafety_level",
         label: "Biosafety Level",
@@ -474,10 +475,48 @@ function normalizeStructuredPayload(payload, fields, payloadName) {
       continue;
     }
 
+    if (field.type === "source") {
+      const sourceId = Number(raw);
+      if (!Number.isInteger(sourceId) || sourceId <= 0) {
+        throw new ApiError(400, `${payloadName}.${field.key} must be a positive integer`);
+      }
+      normalized[field.key] = sourceId;
+      continue;
+    }
+
     normalized[field.key] = String(raw);
   }
 
   return normalized;
+}
+
+function validateStructuredSourceReferences(user, payload, fields, payloadName, currentSourceId = null) {
+  const sourceFields = (Array.isArray(fields) ? fields : []).filter((field) => field.type === "source");
+  if (!sourceFields.length || !payload || typeof payload !== "object") {
+    return payload;
+  }
+
+  for (const field of sourceFields) {
+    const linkedSourceId = payload[field.key];
+    if (linkedSourceId === undefined || linkedSourceId === null || linkedSourceId === "") {
+      continue;
+    }
+
+    if (currentSourceId !== null && linkedSourceId === currentSourceId) {
+      throw new ApiError(400, `${payloadName}.${field.key} cannot reference the same source`);
+    }
+
+    const source = getOne("SELECT id FROM sources WHERE id = ?", linkedSourceId);
+    if (!source) {
+      throw new ApiError(404, `${payloadName}.${field.key} references an unknown source`);
+    }
+
+    if (!getSourceAccess(user, linkedSourceId).allowed) {
+      throw new ApiError(403, `${payloadName}.${field.key} references a source you cannot access`);
+    }
+  }
+
+  return payload;
 }
 
 function getSafeSource(sourceId, canViewSensitive) {
@@ -1100,6 +1139,7 @@ addRoute("POST", "/api/sources", { auth: true, roles: SOURCE_MANAGER_ROLES }, as
 
   const structure = getSourceStructure(sourceType.code);
   let publicData = normalizeStructuredPayload(body.publicData, structure.publicFields, "publicData");
+  publicData = validateStructuredSourceReferences(ctx.user, publicData, structure.publicFields, "publicData");
   if (sourceType.code === "MOSQ") {
     publicData = validateMosquitoPublicData(publicData);
   }
@@ -1280,6 +1320,13 @@ addRoute(
     ctx.body.publicData !== undefined ? ctx.body.publicData : existingPublicData,
     structure.publicFields,
     "publicData"
+  );
+  normalizedPublicData = validateStructuredSourceReferences(
+    ctx.user,
+    normalizedPublicData,
+    structure.publicFields,
+    "publicData",
+    sourceId
   );
   if (nextType.code === "MOSQ") {
     normalizedPublicData = validateMosquitoPublicData(normalizedPublicData);
