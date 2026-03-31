@@ -139,6 +139,7 @@
           </section>
 
           <div class="actions-row">
+            <button id="source-delete-btn" type="button" class="btn ghost danger hidden">Delete Source</button>
             <button id="source-modal-cancel" type="button" class="btn ghost">Cancel</button>
             <button id="source-submit-btn" type="submit" class="btn">Create source</button>
           </div>
@@ -175,6 +176,27 @@
 
         <div class="actions-row">
           <button id="taxonomy-modal-cancel" type="button" class="btn ghost">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="identification-method-modal" class="modal">
+      <div class="modal-card taxonomy-modal-card">
+        <div class="modal-head">
+          <h3>Mosquito Identification Methods</h3>
+          <button id="identification-method-modal-close" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+
+        <section class="grant-box">
+          <div class="taxonomy-editor">
+            <input id="identification-method-input" type="text" placeholder="Add or rename identification method" />
+            <button id="identification-method-submit" class="btn" type="button">Add Method</button>
+          </div>
+          <div id="identification-method-list" class="taxonomy-list"></div>
+        </section>
+
+        <div class="actions-row">
+          <button id="identification-method-modal-cancel" type="button" class="btn ghost">Close</button>
         </div>
       </div>
     </div>
