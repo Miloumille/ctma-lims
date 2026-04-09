@@ -66,6 +66,15 @@ export function canUserManageTeam(user, teamId) {
   return user.role === ROLES.MANAGER;
 }
 
+// ME-05: IMPORTANT — `source_role_acl` and `source_access_config.member_acl_strict`
+// exist in the schema but are NOT consulted here. They are schema-reserved for a
+// future access feature and must NOT be populated by application code: any rows
+// inserted will have no effect on access decisions. The single source of truth for
+// source access decisions is this function and the two tables it queries:
+//   - source_acl            (TEAM grants)
+//   - source_user_access    (USER grants with canViewSensitive)
+//   - source_acl_exclusions (explicit per-user denylist)
+// When the unused feature is implemented, update this comment and wire it in.
 export function getSourceAccess(user, sourceId) {
   if (!user) {
     return { allowed: false, canViewSensitive: false };
@@ -132,6 +141,12 @@ export function getSourceAccess(user, sourceId) {
 }
 
 export function getSubsampleAccess(user, subsampleId) {
+  // HI-03: guard against null/undefined user — without this, the `user.role`
+  // access below throws TypeError and bubbles up as a 500 leaking a stack trace.
+  if (!user) {
+    return { allowed: false, canViewSensitive: false, subsample: null };
+  }
+
   const subsample = getOne("SELECT id, source_id, team_id FROM subsamples WHERE id = ?", subsampleId);
   if (!subsample) {
     return { allowed: false, canViewSensitive: false, subsample: null };

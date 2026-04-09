@@ -44,9 +44,36 @@ const BIND_HOST = String(process.env.BIND_HOST || "127.0.0.1").trim() || "127.0.
 const SESSION_HOURS = 12;
 const API_TOKEN_DEFAULT_DAYS = 90;
 const API_TOKEN_MAX_DAYS = 365;
-const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
+const NODE_ENV = String(process.env.NODE_ENV || "").trim().toLowerCase();
+const IS_PRODUCTION = NODE_ENV === "production";
+
+// CORS: support comma-separated list of allowed origins and a wildcard for dev only.
+// In production, refuse wildcard to prevent cross-origin credential theft (CR-01, HI-05).
+const RAW_CORS_ORIGIN = String(process.env.CORS_ORIGIN || "").trim();
+const CORS_WILDCARD = RAW_CORS_ORIGIN === "*" || (!RAW_CORS_ORIGIN && !IS_PRODUCTION);
+const CORS_ORIGINS = new Set(
+  RAW_CORS_ORIGIN && RAW_CORS_ORIGIN !== "*"
+    ? RAW_CORS_ORIGIN.split(",").map((s) => s.trim()).filter(Boolean)
+    : []
+);
+if (IS_PRODUCTION && (CORS_WILDCARD || CORS_ORIGINS.size === 0)) {
+  console.warn(
+    "[SECURITY] CORS_ORIGIN is unset or set to '*' in production. " +
+      "Set CORS_ORIGIN to your app's base URL (comma-separated list allowed) to prevent cross-origin credential theft."
+  );
+}
+
 const TEAM_COLOR_KEY_MIN = 1;
 const TEAM_COLOR_KEY_MAX = 10;
+
+// Paths that remain accessible when a user has force_password_change = 1 (CR-02).
+// Every other /api/ endpoint is blocked until they set a new password.
+const FORCE_PASSWORD_CHANGE_ALLOWLIST = [
+  "/api/auth/me",
+  "/api/auth/change-password",
+  "/api/auth/logout",
+  "/api/auth/logout-all",
+];
 
 const SOURCE_TYPE_STRUCTURES = {
   PATIENT: {
@@ -211,12 +238,14 @@ function resolveEffectiveMethod(req, parsedUrl) {
     return baseMethod;
   }
 
+  // LO-05: Only honour the header-based override. Query-based _method overrides are a
+  // CSRF vector (an HTML form can POST cross-origin with arbitrary query strings) and
+  // have been removed. Clients that previously used ?_method= must send the
+  // X-HTTP-Method-Override header instead, which is not reachable from simple forms.
   const headerOverride = String(req.headers["x-http-method-override"] || "").trim().toUpperCase();
-  const queryOverride = String(parsedUrl.searchParams.get("_method") || "").trim().toUpperCase();
-  const override = headerOverride || queryOverride;
 
-  if (["PATCH", "DELETE", "PUT"].includes(override)) {
-    return override;
+  if (["PATCH", "DELETE", "PUT"].includes(headerOverride)) {
+    return headerOverride;
   }
 
   return baseMethod;
@@ -1300,7 +1329,19 @@ addRoute("POST", "/api/sources", { auth: true, roles: SOURCE_MANAGER_ROLES }, as
     ctx.user.id
   );
 
-  const confidentialId = body.confidentialId ? String(body.confidentialId).trim() : generateCode("SRC");
+  // LO-07: validate caller-supplied confidentialId to prevent oversized/special-char values.
+  let confidentialId;
+  if (body.confidentialId) {
+    confidentialId = String(body.confidentialId).trim();
+    if (!/^[a-zA-Z0-9._-]{1,64}$/.test(confidentialId)) {
+      throw new ApiError(
+        400,
+        "confidentialId must be 1-64 characters and contain only letters, digits, dots, underscores or dashes"
+      );
+    }
+  } else {
+    confidentialId = generateCode("SRC");
+  }
 
   const createdSource = withTransaction(() => {
     const result = exec(
@@ -1403,10 +1444,8 @@ addRoute(
   "/api/sources/:id",
   { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => {
-  const sourceId = Number(ctx.params.id);
-  if (!Number.isInteger(sourceId)) {
-    throw new ApiError(400, "Invalid source id");
-  }
+  // ME-04: use parseId so 0 / negative values are rejected.
+  const sourceId = parseId(ctx.params.id, "sourceId");
 
   const source = getOne(
     `SELECT s.id, s.confidential_id, s.source_type_id, s.waypoint_id, s.title, s.description, s.created_by,
@@ -1428,6 +1467,17 @@ addRoute(
   const sourceAccess = getSourceAccess(ctx.user, sourceId);
   if (ctx.user.role !== ROLES.ADMIN && !sourceAccess.allowed) {
     throw new ApiError(403, "No access to this source");
+  }
+
+  // CR-04: Write access must be stricter than read access. Only the creator,
+  // a MANAGER, or an ADMIN can mutate a source's core fields. Previously any
+  // TECHNICIAN with team read-access could edit sources they did not own.
+  const canEditSource =
+    ctx.user.role === ROLES.ADMIN ||
+    SOURCE_MANAGER_ROLES.includes(ctx.user.role) ||
+    source.created_by === ctx.user.id;
+  if (!canEditSource) {
+    throw new ApiError(403, "You are not allowed to edit this source");
   }
 
   const typeLookup = pickSourceTypeId(ctx.body);
@@ -1505,6 +1555,16 @@ addRoute(
 
   if (!nextConfidentialId) {
     throw new ApiError(400, "confidentialId cannot be empty");
+  }
+  // LO-07: restrict length and character set when confidentialId is modified.
+  if (
+    ctx.body.confidentialId !== undefined &&
+    !/^[a-zA-Z0-9._-]{1,64}$/.test(nextConfidentialId)
+  ) {
+    throw new ApiError(
+      400,
+      "confidentialId must be 1-64 characters and contain only letters, digits, dots, underscores or dashes"
+    );
   }
   if (!nextTitle) {
     throw new ApiError(400, "title cannot be empty");
@@ -1718,6 +1778,18 @@ addRoute(
       throw new ApiError(403, "No access to this source");
     }
 
+    // CR-05: Deletion cascades to all subsamples and results, so it must be
+    // restricted to the source creator, a MANAGER, or an ADMIN — read access is
+    // not sufficient (previously any TECHNICIAN with team read access could
+    // destroy data they did not own).
+    const canDeleteSource =
+      ctx.user.role === ROLES.ADMIN ||
+      SOURCE_MANAGER_ROLES.includes(ctx.user.role) ||
+      source.created_by === ctx.user.id;
+    if (!canDeleteSource) {
+      throw new ApiError(403, "You are not allowed to delete this source");
+    }
+
     const linkedSampleCount = Number(
       getOne("SELECT COUNT(*) AS count FROM subsamples WHERE source_id = ?", sourceId)?.count || 0
     );
@@ -1736,7 +1808,8 @@ addRoute(
 );
 
 addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: SOURCE_MANAGER_ROLES }, async (ctx) => {
-  const sourceId = Number(ctx.params.id);
+  // ME-04: parseId validates >= 1.
+  const sourceId = parseId(ctx.params.id, "sourceId");
   const source = getOne("SELECT id, created_by FROM sources WHERE id = ?", sourceId);
   if (!source) {
     throw new ApiError(404, "Source not found");
@@ -1745,6 +1818,18 @@ addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: SOURCE_MANAGER_
   const sourceAccess = getSourceAccess(ctx.user, sourceId);
   if (ctx.user.role !== ROLES.ADMIN && !sourceAccess.allowed) {
     throw new ApiError(403, "No access to this source");
+  }
+
+  // CR-04 companion: grant changes are writes to ACL and must be restricted
+  // to the creator, a MANAGER, or an ADMIN. Route-level SOURCE_MANAGER_ROLES
+  // blocks TECHNICIAN/SCIENTIST at the role layer but still permits MANAGERs
+  // from unrelated teams — require ownership or ADMIN here.
+  const canManageGrants =
+    ctx.user.role === ROLES.ADMIN ||
+    source.created_by === ctx.user.id ||
+    ctx.user.role === ROLES.MANAGER;
+  if (!canManageGrants) {
+    throw new ApiError(403, "You are not allowed to manage grants for this source");
   }
 
   const teamGrants = normalizeList(ctx.body.teamGrants);
@@ -1960,7 +2045,8 @@ addRoute("GET", "/api/sources", { auth: true }, async (ctx) => {
 });
 
 addRoute("GET", "/api/sources/:id", { auth: true }, async (ctx) => {
-  const sourceId = Number(ctx.params.id);
+  // ME-04: parseId rejects 0 and negative values.
+  const sourceId = parseId(ctx.params.id, "sourceId");
   const sourceAccess = getSourceAccess(ctx.user, sourceId);
   if (!sourceAccess.allowed) {
     throw new ApiError(403, "You are not allowed to access this source");
@@ -2466,10 +2552,12 @@ function getExperimentByIdForUser(user, experimentId) {
     return row;
   }
 
-  if (Number(row.created_by) === Number(user.id)) {
-    return row;
-  }
-
+  // ME-06: Previously, being the `created_by` on the experiment granted
+  // automatic read access even if the user had later been removed from the
+  // owning team AND had no access to any linked source. That leaked the
+  // experiment's name, protocol, team, and status to users who should no
+  // longer see it. The creator is still allowed, but ONLY if they can either
+  // still access the owning team or see one of the linked sources.
   const sourceIds = getAll(
     `SELECT DISTINCT ss.source_id
      FROM subsample_experiments se
@@ -2480,17 +2568,16 @@ function getExperimentByIdForUser(user, experimentId) {
 
   if (sourceIds.length > 0) {
     const hasVisibleSource = sourceIds.some((sourceId) => getSourceAccess(user, sourceId).allowed);
-    if (!hasVisibleSource) {
-      throw new ApiError(403, "No access to experiment");
+    if (hasVisibleSource) {
+      return row;
     }
+  }
+
+  if (canUserAccessTeam(user, row.team_id)) {
     return row;
   }
 
-  if (!canUserAccessTeam(user, row.team_id)) {
-    throw new ApiError(403, "No access to experiment");
-  }
-
-  return row;
+  throw new ApiError(403, "No access to experiment");
 }
 
 function serializeExperiment(row) {
@@ -3189,9 +3276,19 @@ registerDashboardRoutes({
 });
 
 const server = http.createServer(async (req, res) => {
+  // CR-01 + HI-05: Strict CORS handling.
+  // - Wildcard only when explicitly opted in (dev mode) — never echoed if credentials expected.
+  // - Otherwise only emit Access-Control-Allow-Origin when the request origin is in the allowlist.
   const requestOrigin = String(req.headers.origin || "");
-  const allowOrigin = CORS_ORIGIN === "*" ? "*" : requestOrigin === CORS_ORIGIN ? requestOrigin : CORS_ORIGIN;
-  res.setHeader("Access-Control-Allow-Origin", allowOrigin);
+  let allowOrigin = null;
+  if (CORS_WILDCARD) {
+    allowOrigin = "*";
+  } else if (requestOrigin && CORS_ORIGINS.has(requestOrigin)) {
+    allowOrigin = requestOrigin;
+  }
+  if (allowOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", allowOrigin);
+  }
   res.setHeader("Vary", "Origin");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
   res.setHeader(
@@ -3203,6 +3300,24 @@ const server = http.createServer(async (req, res) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  // HI-02: Strict Content-Security-Policy. The app uses no inline scripts (all JS is in
+  // separate files under /public/js) so 'self' is sufficient for script-src. Inline
+  // styles remain allowed because several HTML files use small inline style attributes.
+  res.setHeader(
+    "Content-Security-Policy",
+    [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob: https:",
+      "font-src 'self' data:",
+      "connect-src 'self'",
+      "frame-ancestors 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+      "object-src 'none'",
+    ].join("; ")
+  );
 
   if (req.method === "OPTIONS") {
     res.writeHead(204);
@@ -3264,6 +3379,19 @@ const server = http.createServer(async (req, res) => {
     }
 
     ensureRole(user, route.roles);
+
+    // CR-02: Enforce force_password_change on EVERY authenticated request.
+    // Previously the flag was only surfaced to the client for UI redirects; a
+    // malicious client / stolen token could skip the redirect and call any API.
+    if (user) {
+      const dbUser = getOne("SELECT force_password_change FROM users WHERE id = ?", user.id);
+      if (
+        dbUser?.force_password_change &&
+        !FORCE_PASSWORD_CHANGE_ALLOWLIST.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`))
+      ) {
+        throw new ApiError(403, "Password change required before continuing");
+      }
+    }
 
     let body = {};
     if (!["GET", "HEAD"].includes(effectiveMethod)) {

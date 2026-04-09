@@ -6,14 +6,28 @@ services:
     container_name: ctma-lims
     restart: unless-stopped
     ports:
+      # Access the app at http://localhost:3000 on your host.
       - "3000:3000"
     env_file:
       - .env
     environment:
+      NODE_ENV: development
       PORT: 3000
+      # BIND_HOST must be 0.0.0.0 inside the container so the published port
+      # on the host can reach the server. On the host's default .env we keep
+      # it as 127.0.0.1 to avoid binding outside localhost for non-Docker runs.
+      BIND_HOST: 0.0.0.0
       DB_PATH: /app/data/lims.db
       BACKUP_DIR: /app/backups
-      APP_BASE_URL: auto
+      APP_BASE_URL: http://localhost:3000
+      # Permissive CORS for local dev only. Override in production.
+      CORS_ORIGIN: "*"
+      BOOTSTRAP_ADMIN_ENABLED: "true"
+      BOOTSTRAP_ADMIN_USERNAME: admin
+      BOOTSTRAP_ADMIN_PASSWORD: admin
+      BOOTSTRAP_ADMIN_FULL_NAME: System Administrator
+      BOOTSTRAP_ADMIN_EMAIL: admin@local.lims
+      SEED_DEMO_DATA: "true"
     volumes:
       - ctma_lims_data:/app/data
       - ctma_lims_backups:/app/backups
@@ -25,7 +39,12 @@ services:
       start_period: 20s
 
 volumes:
+  # Volumes are named globally and marked external so the same data/backup
+  # store persists across project-name changes (e.g. when running compose
+  # from different folders).
   ctma_lims_data:
     name: ctma_lims_data
+    external: true
   ctma_lims_backups:
     name: ctma_lims_backups
+    external: true

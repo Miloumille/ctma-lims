@@ -244,6 +244,11 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
 CREATE TABLE IF NOT EXISTS audit_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   actor_user_id INTEGER REFERENCES users(id),
+  -- LO-06: preserve actor username at write time so deleting a user does not
+  -- silently wipe their historical attribution. This is a compliance requirement
+  -- for a healthcare / vector-surveillance LIMS where audit trails must remain
+  -- attributable even after accounts are removed.
+  actor_username_snapshot TEXT,
   action TEXT NOT NULL,
   entity_type TEXT NOT NULL,
   entity_id TEXT NOT NULL,

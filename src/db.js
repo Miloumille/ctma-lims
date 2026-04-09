@@ -47,15 +47,36 @@ function initDatabase(databasePath = DB_PATH) {
   return database;
 }
 
-function quoteSqlString(value) {
-  return String(value).replaceAll("'", "''");
+// ME-01: VACUUM INTO cannot use bound parameters in SQLite, so we must interpolate
+// the target path. Rather than trusting string-escape alone, validate that the path
+// only contains safe filesystem characters before building the statement. Paths from
+// trusted env vars (DB_PATH) and datestamps fit this pattern; anything with quotes,
+// null bytes, shell metacharacters, or exotic Unicode is rejected outright.
+const SAFE_DB_PATH_RE = /^[A-Za-z0-9._\-/\\:]+$/;
+
+function assertSafeDbPath(value) {
+  const str = String(value || "");
+  if (!str) {
+    throw new Error("Database path cannot be empty");
+  }
+  if (str.includes("\0")) {
+    throw new Error("Database path contains a null byte");
+  }
+  if (!SAFE_DB_PATH_RE.test(str)) {
+    throw new Error(
+      "Database path contains unsupported characters (only letters, digits, '.', '_', '-', '/', '\\', ':' are allowed)"
+    );
+  }
+  return str;
 }
 
 export function createDatabaseSnapshot(targetPath) {
-  mkdirSync(path.dirname(targetPath), { recursive: true });
-  rmSync(targetPath, { force: true });
-  db.exec(`VACUUM INTO '${quoteSqlString(targetPath)}';`);
-  return targetPath;
+  const safePath = assertSafeDbPath(targetPath);
+  mkdirSync(path.dirname(safePath), { recursive: true });
+  rmSync(safePath, { force: true });
+  // Single-quote is explicitly excluded by SAFE_DB_PATH_RE, so direct interpolation is safe.
+  db.exec(`VACUUM INTO '${safePath}';`);
+  return safePath;
 }
 
 export function reconnectDatabase() {
@@ -107,8 +128,21 @@ export function restoreDatabaseFromFile(sourcePath) {
   }
 }
 
+// CR-03: PRAGMA statements cannot bind parameters, so the table name has to be
+// interpolated. Instead of trusting callers, validate that every table name is a
+// plain SQL identifier before embedding it in a PRAGMA. This blocks injection even
+// if a future caller passes a user-derived value. The regex mirrors the allowed
+// character set for SQLite identifiers (letters, digits, underscore) with a
+// leading letter or underscore. It is defined inside the function to avoid TDZ
+// issues, because `db = initDatabase()` at module top level calls this helper
+// before any module-level `const` declarations below this function have been
+// initialized.
 function tableHasColumn(database, tableName, columnName) {
-  const rows = database.prepare(`PRAGMA table_info(${tableName})`).all();
+  const tableStr = String(tableName || "");
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableStr)) {
+    throw new Error(`tableHasColumn: invalid table name '${tableStr}'`);
+  }
+  const rows = database.prepare(`PRAGMA table_info(${tableStr})`).all();
   return rows.some((row) => row.name === columnName);
 }
 
@@ -283,6 +317,18 @@ function runMigrations(database) {
     if (!tableHasColumn(database, "users", "force_password_change")) {
       database.exec(
         "ALTER TABLE users ADD COLUMN force_password_change INTEGER NOT NULL DEFAULT 0 CHECK (force_password_change IN (0, 1));"
+      );
+    }
+    // LO-06: snapshot actor usernames into audit_logs so deletions don't wipe history.
+    if (!tableHasColumn(database, "audit_logs", "actor_username_snapshot")) {
+      database.exec("ALTER TABLE audit_logs ADD COLUMN actor_username_snapshot TEXT;");
+      // Backfill existing rows from the live users table where possible.
+      database.exec(
+        `UPDATE audit_logs
+           SET actor_username_snapshot = (
+             SELECT u.username FROM users u WHERE u.id = audit_logs.actor_user_id
+           )
+         WHERE actor_username_snapshot IS NULL AND actor_user_id IS NOT NULL;`
       );
     }
     database.exec(
@@ -964,10 +1010,21 @@ export function withTransaction(work) {
 }
 
 export function logAudit(actorUserId, action, entityType, entityId, details = null) {
+  // LO-06: Capture the actor's username at write time so the audit record
+  // remains attributable if the user is later deleted. `actor_user_id` is
+  // still a FK for live joins, while `actor_username_snapshot` is an immutable
+  // historical record.
+  let actorUsernameSnapshot = null;
+  if (actorUserId) {
+    const actor = getOne("SELECT username FROM users WHERE id = ?", actorUserId);
+    actorUsernameSnapshot = actor?.username || null;
+  }
+
   exec(
-    `INSERT INTO audit_logs (actor_user_id, action, entity_type, entity_id, details)
-     VALUES (?, ?, ?, ?, ?)`,
+    `INSERT INTO audit_logs (actor_user_id, actor_username_snapshot, action, entity_type, entity_id, details)
+     VALUES (?, ?, ?, ?, ?, ?)`,
     actorUserId,
+    actorUsernameSnapshot,
     action,
     entityType,
     String(entityId),

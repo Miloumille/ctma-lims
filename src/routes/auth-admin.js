@@ -1,3 +1,50 @@
+// HI-04: Simple in-memory rate limiter for authentication endpoints.
+// Keyed by `${action}:${identifier}` where identifier is typically IP + username.
+// Not distributed (single-instance only) — acceptable for a LIMS that runs a
+// single Node process. If the app ever scales horizontally, swap this for Redis.
+const RATE_LIMIT_STATE = new Map();
+
+function rateLimit(action, identifier, { max, windowMs }) {
+  const key = `${action}:${identifier}`;
+  const now = Date.now();
+  const entry = RATE_LIMIT_STATE.get(key);
+
+  if (!entry || entry.resetAt <= now) {
+    RATE_LIMIT_STATE.set(key, { count: 1, resetAt: now + windowMs });
+    return { allowed: true, remaining: max - 1, retryAfter: 0 };
+  }
+
+  entry.count += 1;
+  if (entry.count > max) {
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfter: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)),
+    };
+  }
+
+  return { allowed: true, remaining: Math.max(0, max - entry.count), retryAfter: 0 };
+}
+
+function resetRateLimit(action, identifier) {
+  RATE_LIMIT_STATE.delete(`${action}:${identifier}`);
+}
+
+function getClientIp(req) {
+  const forwarded = String(req?.headers?.["x-forwarded-for"] || "").split(",")[0].trim();
+  return forwarded || req?.socket?.remoteAddress || "unknown";
+}
+
+// Periodically purge expired rate-limit buckets so the Map does not grow unbounded.
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of RATE_LIMIT_STATE.entries()) {
+    if (entry.resetAt <= now) {
+      RATE_LIMIT_STATE.delete(key);
+    }
+  }
+}, 60_000).unref?.();
+
 export function registerAuthAdminRoutes(deps) {
   const {
     addRoute,
@@ -350,11 +397,24 @@ export function registerAuthAdminRoutes(deps) {
 
   addRoute("POST", "/api/auth/login", { auth: false }, async (ctx) => {
     const body = ctx.body;
-    if (!String(body.username || "").trim() || !String(body.password || "")) {
+    const username = String(body.username || "").trim();
+    if (!username || !String(body.password || "")) {
       throw new ApiError(400, "username and password are required");
     }
 
-    const user = getOne("SELECT * FROM users WHERE username = ?", String(body.username).trim());
+    // HI-04: Rate-limit brute-force attempts by IP+username. 10 failures per 15 minutes.
+    const clientIp = getClientIp(ctx.req);
+    const limiterKey = `${clientIp}|${username.toLowerCase()}`;
+    const limit = rateLimit("login", limiterKey, { max: 10, windowMs: 15 * 60 * 1000 });
+    if (!limit.allowed) {
+      const err = new ApiError(
+        429,
+        `Too many login attempts. Try again in ${limit.retryAfter} second(s).`
+      );
+      throw err;
+    }
+
+    const user = getOne("SELECT * FROM users WHERE username = ?", username);
     if (!user || !verifyPassword(body.password, user.password_hash)) {
       throw new ApiError(401, "Invalid username or password");
     }
@@ -366,6 +426,9 @@ export function registerAuthAdminRoutes(deps) {
     if (user.status === "REJECTED") {
       throw new ApiError(403, "Account was rejected by admin");
     }
+
+    // Successful login clears the rate-limit bucket for this IP+username pair.
+    resetRateLimit("login", limiterKey);
 
     const token = generateSessionToken();
     exec(
@@ -480,6 +543,22 @@ export function registerAuthAdminRoutes(deps) {
       throw new ApiError(400, "email or username is required");
     }
 
+    // HI-04: Rate-limit reset requests per IP+identifier. 5 per hour is generous
+    // for legitimate users and still bounds how many tokens a single attacker can
+    // create for one account.
+    const clientIp = getClientIp(ctx.req);
+    const limit = rateLimit(
+      "forgot-password",
+      `${clientIp}|${rawIdentifier.toLowerCase()}`,
+      { max: 5, windowMs: 60 * 60 * 1000 }
+    );
+    if (!limit.allowed) {
+      throw new ApiError(
+        429,
+        `Too many reset requests. Try again in ${limit.retryAfter} second(s).`
+      );
+    }
+
     const user = isValidEmail(rawIdentifier)
       ? getOne("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", rawIdentifier)
       : getOne("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", rawIdentifier);
@@ -490,7 +569,9 @@ export function registerAuthAdminRoutes(deps) {
       };
     }
 
-    exec("UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL", nowIso(), user.id);
+    // ME-02: Delete (don't just mark used) any pending reset tokens for this
+    // user so the table cannot grow unbounded if SMTP is misconfigured.
+    exec("DELETE FROM password_reset_tokens WHERE user_id = ? AND used_at IS NULL", user.id);
     const token = generateApiToken();
     exec(
       `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
@@ -518,6 +599,20 @@ export function registerAuthAdminRoutes(deps) {
   });
 
   addRoute("POST", "/api/auth/reset-password", { auth: false }, async (ctx) => {
+    // HI-04: rate-limit reset-password submissions per IP to make token
+    // guessing infeasible (tokens are 256 bits, but throttle anyway).
+    const clientIp = getClientIp(ctx.req);
+    const limit = rateLimit("reset-password", clientIp, {
+      max: 20,
+      windowMs: 15 * 60 * 1000,
+    });
+    if (!limit.allowed) {
+      throw new ApiError(
+        429,
+        `Too many reset attempts. Try again in ${limit.retryAfter} second(s).`
+      );
+    }
+
     const token = String(ctx.body.token || "").trim();
     const newPassword = String(ctx.body.newPassword || "");
     if (!token || !newPassword) {
@@ -673,8 +768,14 @@ export function registerAuthAdminRoutes(deps) {
   });
 
   addRoute("GET", "/api/admin/users/pending", { auth: true, roles: ADMIN_ONLY_ROLES }, async () => {
+    // LO-04: Select only the columns sanitizeUser needs. Avoids pulling
+    // password_hash into memory as defense-in-depth if sanitizeUser is ever refactored.
     const users = getAll(
-      `SELECT * FROM users WHERE status = 'PENDING' ORDER BY created_at ASC`
+      `SELECT id, username, full_name, email, role, status, force_password_change,
+              approved_at, approved_by, created_at
+       FROM users
+       WHERE status = 'PENDING'
+       ORDER BY created_at ASC`
     ).map(sanitizeUser);
     return { users };
   });
@@ -777,10 +878,16 @@ export function registerAuthAdminRoutes(deps) {
       emailError = error?.message || "Invite email delivery failed";
     }
 
+    // HI-01: Only return the temporary password in the response body when the
+    // invitation email could not be delivered. Otherwise the plaintext password
+    // would end up in proxy logs, devtools network tabs, and any client-side
+    // audit trail that captures response bodies.
     return {
-      message: emailSent ? "Account created and invite email sent" : "Account created, but invite email could not be sent",
+      message: emailSent
+        ? "Account created and invite email sent"
+        : "Account created, but invite email could not be sent",
       user: getAdminUserDetails(createdUser.id),
-      temporaryPassword,
+      temporaryPassword: emailSent ? null : temporaryPassword,
       emailSent,
       emailError,
     };
@@ -906,6 +1013,16 @@ export function registerAuthAdminRoutes(deps) {
 
     withTransaction(() => {
       exec("UPDATE users SET approved_by = NULL WHERE approved_by = ?", userId);
+      // LO-06: Ensure every audit log row tied to this user has an
+      // actor_username_snapshot before we null the FK, so historical
+      // attribution is preserved for compliance/forensics.
+      exec(
+        `UPDATE audit_logs
+           SET actor_username_snapshot = COALESCE(actor_username_snapshot, ?)
+         WHERE actor_user_id = ?`,
+        user.username,
+        userId
+      );
       exec("UPDATE audit_logs SET actor_user_id = NULL WHERE actor_user_id = ?", userId);
 
       exec("UPDATE teams SET created_by = ? WHERE created_by = ?", ctx.user.id, userId);
@@ -984,6 +1101,21 @@ export function registerAuthAdminRoutes(deps) {
 
     const nextStatus =
       ctx.body.status !== undefined ? normalizeAdminUserStatus(ctx.body.status, existing.status) : existing.status;
+
+    // ME-03: PENDING is an initial state only. Once a user is ACTIVE or
+    // REJECTED they should not be "reset" to PENDING without explicit
+    // intent — doing so would corrupt the approval history. Admins who
+    // want to re-evaluate a rejected user should set them back to ACTIVE
+    // (and update role) or delete + recreate the account.
+    if (
+      nextStatus === "PENDING" &&
+      existing.status !== "PENDING"
+    ) {
+      throw new ApiError(
+        400,
+        `Cannot transition user from ${existing.status} back to PENDING. Set status to ACTIVE or delete the account instead.`
+      );
+    }
 
     const newPassword = ctx.body.newPassword !== undefined ? String(ctx.body.newPassword || "") : "";
     if (newPassword) {

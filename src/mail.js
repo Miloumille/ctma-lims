@@ -1,12 +1,16 @@
 import nodemailer from "nodemailer";
 
-const SMTP_HOST = process.env.MAIL_SMTP_HOST || "ssl0.ovh.net";
+// LO-01 / LO-02: Do not default to a real infrastructure host or organisation
+// email. All mail config must be explicit via environment variables; if any
+// required variable is missing, the mail service simply reports itself as
+// disabled and outgoing mail is skipped (send() returns skipped: true).
+const SMTP_HOST = String(process.env.MAIL_SMTP_HOST || "").trim();
 const SMTP_PORT = Number(process.env.MAIL_SMTP_PORT || 465);
 const SMTP_SECURE = String(process.env.MAIL_SMTP_SECURE || "true").trim().toLowerCase() !== "false";
-const SMTP_USER = process.env.MAIL_SMTP_USER || "";
-const SMTP_PASS = process.env.MAIL_SMTP_PASS || "";
-const FROM_ADDRESS = process.env.MAIL_FROM_ADDRESS || "noreply@gbl-blife.com";
-const FROM_NAME = process.env.MAIL_FROM_NAME || "GBL B-Life Support";
+const SMTP_USER = String(process.env.MAIL_SMTP_USER || "").trim();
+const SMTP_PASS = String(process.env.MAIL_SMTP_PASS || "");
+const FROM_ADDRESS = String(process.env.MAIL_FROM_ADDRESS || "").trim();
+const FROM_NAME = String(process.env.MAIL_FROM_NAME || "CTMA LIMS").trim() || "CTMA LIMS";
 const rawAppBaseUrl = String(process.env.APP_BASE_URL || "").trim();
 const APP_BASE_URL =
   !rawAppBaseUrl || rawAppBaseUrl.toLowerCase() === "auto"
@@ -27,7 +31,8 @@ export function createMailService() {
   let transporter = null;
 
   function isEnabled() {
-    return Boolean(SMTP_USER && SMTP_PASS && FROM_ADDRESS);
+    // Require all core SMTP config. Without a host there is nothing to connect to.
+    return Boolean(SMTP_HOST && SMTP_USER && SMTP_PASS && FROM_ADDRESS);
   }
 
   function getTransporter() {
