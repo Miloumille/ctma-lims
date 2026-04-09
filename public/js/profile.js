@@ -11,6 +11,7 @@ const els = {
   prefDefaultMode: document.getElementById("pref-default-mode"),
   prefDateFormat: document.getElementById("pref-date-format"),
   passwordForm: document.getElementById("password-form"),
+  passwordRequired: document.getElementById("profile-password-required"),
   currentPassword: document.getElementById("current-password"),
   newPassword: document.getElementById("new-password"),
   confirmPassword: document.getElementById("confirm-password"),
@@ -140,6 +141,15 @@ async function init() {
     setAccountForm(user);
     loadLocalPreferences();
     els.prefDefaultMode.value = getActiveMode();
+    const forcePasswordChange = new URLSearchParams(window.location.search).get("forcePasswordChange") === "1";
+    if (user.forcePasswordChange || forcePasswordChange) {
+      els.passwordRequired.classList.remove("hidden");
+      els.passwordRequired.textContent = "Password change required before continuing.";
+      showStatus("Password change required before continuing.", true);
+    } else {
+      els.passwordRequired.classList.add("hidden");
+      els.passwordRequired.textContent = "";
+    }
     await loadTokens();
   } catch (error) {
     showStatus(error.message, true);
@@ -181,6 +191,11 @@ async function init() {
     try {
       await changePassword(els.currentPassword.value, els.newPassword.value);
       els.passwordForm.reset();
+      els.passwordRequired.classList.add("hidden");
+      els.passwordRequired.textContent = "";
+      const url = new URL(window.location.href);
+      url.searchParams.delete("forcePasswordChange");
+      window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
       showStatus("Password updated");
     } catch (error) {
       showStatus(error.message, true);

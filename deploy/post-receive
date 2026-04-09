@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REMOTE_HOME="/home/ctma"
+APP_NAME="ctma-lims"
+DEPLOY_ROOT="$REMOTE_HOME/apps/$APP_NAME"
+REPO_DIR="$REMOTE_HOME/repos/$APP_NAME.git"
+CONFIG_FILE="$DEPLOY_ROOT/shared/config/deploy.env"
+DEPLOY_BRANCH="master"
+
+if [ -f "$CONFIG_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$CONFIG_FILE"
+fi
+
+mkdir -p "$DEPLOY_ROOT/releases" "$DEPLOY_ROOT/shared/config"
+
+while read -r oldrev newrev refname; do
+  [ "$refname" = "refs/heads/$DEPLOY_BRANCH" ] || continue
+
+  release_dir="$DEPLOY_ROOT/releases/$(date +%Y%m%d%H%M%S)"
+  mkdir -p "$release_dir"
+  git --work-tree="$release_dir" --git-dir="$REPO_DIR" checkout -f "$DEPLOY_BRANCH"
+  ln -sfn "$release_dir" "$DEPLOY_ROOT/current"
+  "$release_dir/scripts/deploy-remote.sh" "$DEPLOY_ROOT"
+done

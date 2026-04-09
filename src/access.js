@@ -85,6 +85,17 @@ export function getSourceAccess(user, sourceId) {
     return { allowed: true, canViewSensitive: true };
   }
 
+  const explicitExclusion = getOne(
+    `SELECT id
+     FROM source_acl_exclusions
+     WHERE source_id = ? AND user_id = ?`,
+    sourceId,
+    user.id
+  );
+  if (explicitExclusion) {
+    return { allowed: false, canViewSensitive: false };
+  }
+
   const explicitUserAccess = getOne(
     `SELECT can_view_sensitive
      FROM source_user_access
@@ -94,6 +105,23 @@ export function getSourceAccess(user, sourceId) {
   );
 
   if (!explicitUserAccess) {
+    const teamAccess = getOne(
+      `SELECT sa.subject_id
+       FROM source_acl sa
+       JOIN team_memberships tm
+         ON tm.team_id = sa.subject_id
+        AND tm.user_id = ?
+       WHERE sa.source_id = ?
+         AND sa.subject_type = 'TEAM'
+       LIMIT 1`,
+      user.id,
+      sourceId
+    );
+
+    if (teamAccess) {
+      return { allowed: true, canViewSensitive: false };
+    }
+
     return { allowed: false, canViewSensitive: false };
   }
 

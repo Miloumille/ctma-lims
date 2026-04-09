@@ -1,4 +1,5 @@
 import { api, currentUser, login, setToken } from "./api.js";
+import { setStatusMessage } from "./status.js";
 
 const loginTab = document.getElementById("tab-login");
 const registerTab = document.getElementById("tab-register");
@@ -9,8 +10,7 @@ const forgotForm = document.getElementById("forgot-form");
 const status = document.getElementById("status");
 
 function setStatus(message, isError = false) {
-  status.textContent = message || "";
-  status.classList.toggle("error", Boolean(isError));
+  setStatusMessage(status, message, isError);
 }
 
 function showMode(mode) {
@@ -24,8 +24,8 @@ function showMode(mode) {
 
 async function tryExistingSession() {
   try {
-    await currentUser();
-    window.location.href = "/dashboard.html";
+    const user = await currentUser();
+    window.location.href = user?.forcePasswordChange ? "/profile.html?forcePasswordChange=1#security" : "/dashboard.html";
   } catch {
     setToken(null);
   }
@@ -40,8 +40,12 @@ loginForm.addEventListener("submit", async (event) => {
   const formData = new FormData(loginForm);
 
   try {
-    await login(formData.get("username"), formData.get("password"));
+    const payload = await login(formData.get("username"), formData.get("password"));
     setStatus("Login successful");
+    if (payload?.user?.forcePasswordChange) {
+      window.location.href = "/profile.html?forcePasswordChange=1#security";
+      return;
+    }
     window.location.href = "/dashboard.html";
   } catch (error) {
     setStatus(error.message, true);

@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node --env-file=.env src/server.js",
     "dev": "node --env-file=.env --watch src/server.js",
-    "run:fresh": "sh -c 'PORT_TO_KILL=\"${PORT:-3000}\"; PIDS=\"$(lsof -ti tcp:$PORT_TO_KILL)\"; if [ -n \"$PIDS\" ]; then kill $PIDS; fi; node --env-file=.env src/server.js'"
+    "run:fresh": "sh -c 'PORT_TO_KILL=\"${PORT:-3000}\"; PIDS=\"$(lsof -ti tcp:$PORT_TO_KILL)\"; if [ -n \"$PIDS\" ]; then kill $PIDS; fi; node --env-file=.env src/server.js'",
+    "seed:demo": "node scripts/seed-demo-data.js"
   },
   "engines": {
     "node": ">=22"

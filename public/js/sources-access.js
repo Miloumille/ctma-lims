@@ -44,22 +44,18 @@ export function createSourceAccessController(deps) {
     await Promise.all(teamIds.map((teamId) => ensureTeamMembersLoaded(teamId)));
   }
 
-  function collectAllowedUserGrants() {
+  function collectDeniedUserIds() {
     const seen = new Set();
     return Array.from(els.memberAccessList.querySelectorAll("[data-member-access]"))
-      .filter((input) => input.checked && !input.disabled)
+      .filter((input) => !input.checked && !input.disabled)
       .map((input) => Number(input.value))
-      .filter((userId) => Number.isInteger(userId) && userId > 0 && !seen.has(userId) && seen.add(userId))
-      .map((userId) => ({
-        userId,
-        canViewSensitive: false,
-      }));
+      .filter((userId) => Number.isInteger(userId) && userId > 0 && !seen.has(userId) && seen.add(userId));
   }
 
-  function syncExplicitUsersFromDom() {
-    state.explicitUserGrantIds = new Set(
-      collectAllowedUserGrants()
-        .map((grant) => Number(grant.userId))
+  function syncExcludedUsersFromDom() {
+    state.excludedUserIds = new Set(
+      collectDeniedUserIds()
+        .map((userId) => Number(userId))
         .filter((userId) => Number.isInteger(userId) && userId > 0)
     );
   }
@@ -78,7 +74,7 @@ export function createSourceAccessController(deps) {
         checkbox.checked = String(checkbox.dataset.membershipRole || "").toUpperCase() === "LEAD";
       }
     }
-    syncExplicitUsersFromDom();
+    syncExcludedUsersFromDom();
   }
 
   function renderMemberAccess() {
@@ -90,7 +86,7 @@ export function createSourceAccessController(deps) {
     const teamIds = selectedTeamIds();
     els.memberAccessSection?.classList.toggle("hidden", !teamIds.length);
     if (!teamIds.length) {
-      els.memberAccessList.innerHTML = `<p class="muted">Select one or more teams first, then choose exactly which accounts can access this source.</p>`;
+      els.memberAccessList.innerHTML = `<p class="muted">Select one or more teams first. Team members are allowed by default; uncheck a person here to exclude them from this source.</p>`;
       return;
     }
 
@@ -125,7 +121,7 @@ export function createSourceAccessController(deps) {
             const user = member.user || {};
             const userId = Number(member.userId);
             const forcedAccess = userId === state.currentSourceCreatorId;
-            const checked = forcedAccess || state.explicitUserGrantIds.has(userId);
+            const checked = forcedAccess || !state.excludedUserIds.has(userId);
             return `
               <label class="member-access-row">
                 <input
@@ -163,8 +159,8 @@ export function createSourceAccessController(deps) {
     els.memberAccessList.innerHTML = `
       <div class="member-access-toolbar">
         <button class="btn tiny ghost" type="button" data-member-bulk="leads">Select Leads</button>
-        <button class="btn tiny ghost" type="button" data-member-bulk="all">Select All</button>
-        <button class="btn tiny ghost" type="button" data-member-bulk="clear">Clear All</button>
+        <button class="btn tiny ghost" type="button" data-member-bulk="all">Allow All</button>
+        <button class="btn tiny ghost" type="button" data-member-bulk="clear">Exclude All</button>
       </div>
       ${sectionsHtml}
     `;
@@ -177,7 +173,7 @@ export function createSourceAccessController(deps) {
 
     for (const checkbox of els.memberAccessList.querySelectorAll("[data-member-access]")) {
       checkbox.addEventListener("change", () => {
-        syncExplicitUsersFromDom();
+        syncExcludedUsersFromDom();
       });
     }
   }
@@ -210,7 +206,7 @@ export function createSourceAccessController(deps) {
             showStatus(error.message, true);
           }
         }
-        syncExplicitUsersFromDom();
+        syncExcludedUsersFromDom();
         renderMemberAccess();
         updateSourceModalSections();
       });
@@ -264,8 +260,8 @@ export function createSourceAccessController(deps) {
     resetTeamGrants,
     applyTeamGrants,
     collectTeamGrants,
-    syncExplicitUsersFromDom,
-    collectAllowedUserGrants,
+    syncExcludedUsersFromDom,
+    collectDeniedUserIds,
     applyMemberBulkAction,
   };
 }

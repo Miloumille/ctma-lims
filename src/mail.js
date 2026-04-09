@@ -155,7 +155,7 @@ export function createMailService() {
     });
   }
 
-  async function sendAdminPasswordResetNotice({ to, fullName, username }) {
+  async function sendAdminPasswordResetNotice({ to, fullName, username, temporaryPassword = null }) {
     if (!to) {
       return { sent: false, skipped: true, reason: "missing_email" };
     }
@@ -167,9 +167,32 @@ export function createMailService() {
         <p>Hello ${escapeHtml(fullName || username)},</p>
         <p>An administrator updated your CTMA LIMS password.</p>
         <p>Username: <strong>${escapeHtml(username)}</strong></p>
+        ${temporaryPassword ? `<p>Temporary password: <strong>${escapeHtml(temporaryPassword)}</strong></p>` : ""}
         <p>You can log in here: <a href="${loginUrl}">${loginUrl}</a></p>
+        ${temporaryPassword ? "<p>You will be asked to change your password after login.</p>" : ""}
       `,
-      text: `Hello ${fullName || username},\n\nAn administrator updated your CTMA LIMS password.\nUsername: ${username}\nLogin: ${loginUrl}`,
+      text: `Hello ${fullName || username},\n\nAn administrator updated your CTMA LIMS password.\nUsername: ${username}${temporaryPassword ? `\nTemporary password: ${temporaryPassword}` : ""}\nLogin: ${loginUrl}${temporaryPassword ? "\nYou will be asked to change your password after login." : ""}`,
+    });
+  }
+
+  async function sendAdminCreatedAccountInvite({ to, fullName, username, role, temporaryPassword }) {
+    if (!to) {
+      return { sent: false, skipped: true, reason: "missing_email" };
+    }
+    const loginUrl = new URL("/login.html", APP_BASE_URL).toString();
+    return send({
+      to,
+      subject: "Your CTMA LIMS account is ready",
+      html: `
+        <p>Hello ${escapeHtml(fullName || username)},</p>
+        <p>An administrator created your CTMA LIMS account.</p>
+        <p>Username: <strong>${escapeHtml(username)}</strong></p>
+        <p>Role: <strong>${escapeHtml(role)}</strong></p>
+        <p>Temporary password: <strong>${escapeHtml(temporaryPassword)}</strong></p>
+        <p>Log in here: <a href="${loginUrl}">${loginUrl}</a></p>
+        <p>You will be asked to change your password after login.</p>
+      `,
+      text: `Hello ${fullName || username},\n\nAn administrator created your CTMA LIMS account.\nUsername: ${username}\nRole: ${role}\nTemporary password: ${temporaryPassword}\nLogin: ${loginUrl}\nYou will be asked to change your password after login.`,
     });
   }
 
@@ -183,5 +206,6 @@ export function createMailService() {
     sendPasswordReset,
     sendPasswordChanged,
     sendAdminPasswordResetNotice,
+    sendAdminCreatedAccountInvite,
   };
 }

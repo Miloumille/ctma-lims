@@ -3,9 +3,12 @@ version = 1
 name = "CTMA_LIMS"
 
 [setup]
-script = ""
+script = '''
+docker compose down && docker compose up -d --build
+
+'''
 
 [[actions]]
 name = "Run"
 icon = "run"
-command = "npm run run:fresh"
+command = "docker compose down && docker compose up -d --build"

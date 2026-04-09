@@ -40,6 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, "..", "public");
 const mailService = createMailService();
 
 const PORT = Number(process.env.PORT || 3000);
+const BIND_HOST = String(process.env.BIND_HOST || "127.0.0.1").trim() || "127.0.0.1";
 const SESSION_HOURS = 12;
 const API_TOKEN_DEFAULT_DAYS = 90;
 const API_TOKEN_MAX_DAYS = 365;
@@ -81,7 +82,24 @@ const SOURCE_TYPE_STRUCTURES = {
         required: true,
         options: ["Egg", "Larva", "Pupa", "Adult"],
       },
-      { key: "pool_size", label: "Pool Size", type: "number", required: true },
+      { key: "male_count", label: "Num Males", type: "number", required: true, hiddenInTable: true },
+      { key: "female_count", label: "Num Females", type: "number", required: true, hiddenInTable: true },
+      {
+        key: "total_ind",
+        label: "Total Ind",
+        type: "number",
+        required: false,
+        calculated: true,
+        readonly: true,
+        hiddenInTable: true,
+      },
+      {
+        key: "identification_method",
+        label: "Identification Method",
+        type: "text",
+        required: true,
+        hiddenInTable: true,
+      },
       { key: "collection_date", label: "Collection Date", type: "date", required: true },
     ],
     sensitiveFields: [{ key: "collector_name", label: "Collector Name", type: "text", required: false }],
@@ -97,7 +115,6 @@ const SOURCE_TYPE_STRUCTURES = {
       },
       { key: "organism_name", label: "Organism Name", type: "text", required: true },
       { key: "strain_or_isolate", label: "Strain / Isolate", type: "text", required: true },
-      { key: "matrix", label: "Matrix", type: "text", required: false },
       { key: "matrix_source_id", label: "Linked Source", type: "source", required: false },
       {
         key: "biosafety_level",
@@ -303,6 +320,7 @@ function sanitizeUser(userRow) {
     email: userRow.email,
     role: userRow.role,
     status: userRow.status,
+    forcePasswordChange: Boolean(userRow.force_password_change),
     approvedAt: userRow.approved_at || null,
     createdAt: userRow.created_at,
   };
@@ -519,7 +537,55 @@ function validateStructuredSourceReferences(user, payload, fields, payloadName, 
   return payload;
 }
 
-function getSafeSource(sourceId, canViewSensitive) {
+function buildLinkedSourceSummary(row) {
+  if (!row) {
+    return null;
+  }
+
+  return {
+    id: row.id,
+    confidentialId: row.confidential_id,
+    title: row.title,
+    sourceTypeCode: row.source_type_code,
+    sourceTypeName: row.source_type_name,
+  };
+}
+
+function resolveStructuredSourceLinks(user, payload, fields) {
+  const sourceFields = (Array.isArray(fields) ? fields : []).filter((field) => field.type === "source");
+  if (!sourceFields.length || !payload || typeof payload !== "object") {
+    return {};
+  }
+
+  const linkedSources = {};
+  for (const field of sourceFields) {
+    const linkedSourceId = Number(payload[field.key]);
+    if (!Number.isInteger(linkedSourceId) || linkedSourceId <= 0) {
+      continue;
+    }
+
+    if (user.role !== ROLES.ADMIN && !getSourceAccess(user, linkedSourceId).allowed) {
+      continue;
+    }
+
+    const linkedSource = getOne(
+      `SELECT s.id, s.confidential_id, s.title,
+              st.code AS source_type_code, st.name AS source_type_name
+       FROM sources s
+       JOIN source_types st ON st.id = s.source_type_id
+       WHERE s.id = ?`,
+      linkedSourceId
+    );
+
+    if (linkedSource) {
+      linkedSources[field.key] = buildLinkedSourceSummary(linkedSource);
+    }
+  }
+
+  return linkedSources;
+}
+
+function getSafeSource(user, sourceId, canViewSensitive) {
   const source = getOne(
     `SELECT s.id, s.confidential_id, s.title, s.description, s.created_at,
             s.waypoint_id, w.name AS waypoint_name, w.team_id AS waypoint_team_id,
@@ -538,6 +604,9 @@ function getSafeSource(sourceId, canViewSensitive) {
   if (!source) {
     return null;
   }
+
+  const structure = getSourceStructure(source.source_type_code);
+  const publicData = stripLegacyMicroMatrixField(source.source_type_code, safeJsonParse(source.public_payload, {}));
 
   const result = {
     id: source.id,
@@ -563,9 +632,10 @@ function getSafeSource(sourceId, canViewSensitive) {
       : null,
     waypointId: source.waypoint_id || null,
     waypointName: source.waypoint_name || null,
-    publicData: safeJsonParse(source.public_payload, {}),
+    publicData,
+    linkedSources: resolveStructuredSourceLinks(user, publicData, structure.publicFields),
     sensitiveData: null,
-    structure: getSourceStructure(source.source_type_code),
+    structure,
   };
 
   if (canViewSensitive) {
@@ -592,6 +662,16 @@ function normalizeSourceTypeCode(value, fallback = null) {
     throw new ApiError(400, "Invalid sourceTypeCode");
   }
   return normalized;
+}
+
+function stripLegacyMicroMatrixField(sourceTypeCode, payload) {
+  const normalizedType = normalizeSourceTypeCode(sourceTypeCode);
+  if (normalizedType !== "MICRO" || !payload || typeof payload !== "object") {
+    return payload;
+  }
+
+  const { matrix, ...rest } = payload;
+  return rest;
 }
 
 function resolveWaypointIdForSource(user, sourceTypeCode, rawWaypointId, currentWaypointId = null) {
@@ -726,6 +806,45 @@ function validateUserGrantsAgainstTeams(teamIds, userGrants, creatorUserId) {
       .filter((userId) => Number.isInteger(userId) && userId > 0),
     creatorUserId,
     "user grants"
+  );
+}
+
+function validateDeniedUsersAgainstTeams(teamIds, deniedUserIds, creatorUserId) {
+  validateUsersAgainstGrantedTeams(
+    teamIds,
+    deniedUserIds
+      .map((userId) => Number(userId))
+      .filter((userId) => Number.isInteger(userId) && userId > 0),
+    creatorUserId,
+    "denied users"
+  );
+}
+
+function getSourceExcludedUserIds(sourceId) {
+  return getAll(
+    `SELECT user_id
+     FROM source_acl_exclusions
+     WHERE source_id = ?
+     ORDER BY user_id ASC`,
+    sourceId
+  ).map((row) => Number(row.user_id));
+}
+
+function normalizeDeniedUserIds(rawList) {
+  return Array.from(
+    new Set(
+      normalizeList(rawList)
+        .map((entry) => {
+          if (typeof entry === "number") {
+            return Number(entry);
+          }
+          if (entry && typeof entry === "object" && entry.userId !== undefined) {
+            return Number(entry.userId);
+          }
+          return Number.NaN;
+        })
+        .filter((userId) => Number.isInteger(userId) && userId > 0)
+    )
   );
 }
 
@@ -1139,6 +1258,7 @@ addRoute("POST", "/api/sources", { auth: true, roles: SOURCE_MANAGER_ROLES }, as
 
   const structure = getSourceStructure(sourceType.code);
   let publicData = normalizeStructuredPayload(body.publicData, structure.publicFields, "publicData");
+  publicData = stripLegacyMicroMatrixField(sourceType.code, publicData);
   publicData = validateStructuredSourceReferences(ctx.user, publicData, structure.publicFields, "publicData");
   if (sourceType.code === "MOSQ") {
     publicData = validateMosquitoPublicData(publicData);
@@ -1156,6 +1276,7 @@ addRoute("POST", "/api/sources", { auth: true, roles: SOURCE_MANAGER_ROLES }, as
 
   const teamGrants = normalizeList(body.teamGrants);
   const userGrants = normalizeList(body.userGrants);
+  const deniedUserIds = normalizeDeniedUserIds(body.deniedUserIds);
   const waypointId = resolveWaypointIdForSource(ctx.user, sourceType.code, body.waypointId, null);
 
   for (const grant of teamGrants) {
@@ -1171,6 +1292,11 @@ addRoute("POST", "/api/sources", { auth: true, roles: SOURCE_MANAGER_ROLES }, as
   validateUserGrantsAgainstTeams(
     teamGrants.map((grant) => grant.teamId),
     userGrants,
+    ctx.user.id
+  );
+  validateDeniedUsersAgainstTeams(
+    teamGrants.map((grant) => grant.teamId),
+    deniedUserIds,
     ctx.user.id
   );
 
@@ -1248,10 +1374,19 @@ addRoute("POST", "/api/sources", { auth: true, roles: SOURCE_MANAGER_ROLES }, as
     }
 
     exec("DELETE FROM source_acl_exclusions WHERE source_id = ?", sourceId);
+    for (const userId of deniedUserIds) {
+      exec(
+        `INSERT INTO source_acl_exclusions (source_id, user_id)
+         VALUES (?, ?)
+         ON CONFLICT(source_id, user_id) DO NOTHING`,
+        sourceId,
+        userId
+      );
+    }
     exec("DELETE FROM source_role_acl WHERE source_id = ?", sourceId);
     exec("DELETE FROM source_access_config WHERE source_id = ?", sourceId);
 
-    return getSafeSource(sourceId, true);
+    return getSafeSource(ctx.user, sourceId, true);
   });
 
   logAudit(ctx.user.id, "CREATE_SOURCE", "SOURCE", createdSource.id, {
@@ -1321,6 +1456,7 @@ addRoute(
     structure.publicFields,
     "publicData"
   );
+  normalizedPublicData = stripLegacyMicroMatrixField(nextType.code, normalizedPublicData);
   normalizedPublicData = validateStructuredSourceReferences(
     ctx.user,
     normalizedPublicData,
@@ -1376,11 +1512,13 @@ addRoute(
 
   const teamGrants = normalizeList(ctx.body.teamGrants);
   const userGrants = normalizeList(ctx.body.userGrants);
+  const deniedUserIds = normalizeDeniedUserIds(ctx.body.deniedUserIds);
   const updateTeamGrants = ctx.body.teamGrants !== undefined;
   const updateUserGrants = ctx.body.userGrants !== undefined;
+  const updateDeniedUsers = ctx.body.deniedUserIds !== undefined;
   const canManageGrants = SOURCE_MANAGER_ROLES.includes(ctx.user.role);
 
-  if ((updateTeamGrants || updateUserGrants) && !canManageGrants) {
+  if ((updateTeamGrants || updateUserGrants || updateDeniedUsers) && !canManageGrants) {
     throw new ApiError(403, "You cannot update source access grants");
   }
 
@@ -1412,6 +1550,9 @@ addRoute(
   const effectiveTeamGrantIds = updateTeamGrants ? teamGrants.map((grant) => grant.teamId) : currentTeamGrantIds;
   if (updateUserGrants) {
     validateUserGrantsAgainstTeams(effectiveTeamGrantIds, userGrants, source.created_by);
+  }
+  if (updateDeniedUsers) {
+    validateDeniedUsersAgainstTeams(effectiveTeamGrantIds, deniedUserIds, source.created_by);
   }
 
   let effectiveSensitiveUpdateMode = sensitiveUpdateMode;
@@ -1510,16 +1651,28 @@ addRoute(
       }
     }
 
-    if (updateTeamGrants || updateUserGrants) {
-      exec("DELETE FROM source_acl WHERE source_id = ? AND subject_type = 'USER'", sourceId);
+    if (updateDeniedUsers) {
       exec("DELETE FROM source_acl_exclusions WHERE source_id = ?", sourceId);
+      for (const userId of deniedUserIds) {
+        exec(
+          `INSERT INTO source_acl_exclusions (source_id, user_id)
+           VALUES (?, ?)
+           ON CONFLICT(source_id, user_id) DO NOTHING`,
+          sourceId,
+          userId
+        );
+      }
+    }
+
+    if (updateTeamGrants || updateUserGrants || updateDeniedUsers) {
+      exec("DELETE FROM source_acl WHERE source_id = ? AND subject_type = 'USER'", sourceId);
       exec("DELETE FROM source_role_acl WHERE source_id = ?", sourceId);
       exec("DELETE FROM source_access_config WHERE source_id = ?", sourceId);
     }
   });
 
   const updatedAccess = getSourceAccess(ctx.user, sourceId);
-  const updated = getSafeSource(sourceId, updatedAccess.canViewSensitive || ctx.user.role === ROLES.ADMIN);
+  const updated = getSafeSource(ctx.user, sourceId, updatedAccess.canViewSensitive || ctx.user.role === ROLES.ADMIN);
   const teamGrantsForSource = getAll(
     `SELECT subject_id, can_view_sensitive
      FROM source_acl WHERE source_id = ? AND subject_type = 'TEAM'`,
@@ -1543,6 +1696,45 @@ addRoute(
   };
 });
 
+addRoute(
+  "DELETE",
+  "/api/sources/:id",
+  { auth: true, roles: LAB_OPERATOR_ROLES },
+  async (ctx) => {
+    const sourceId = parseId(ctx.params.id, "sourceId");
+    const source = getOne(
+      `SELECT s.id, s.confidential_id, s.created_by
+       FROM sources s
+       WHERE s.id = ?`,
+      sourceId
+    );
+
+    if (!source) {
+      throw new ApiError(404, "Source not found");
+    }
+
+    const sourceAccess = getSourceAccess(ctx.user, sourceId);
+    if (!sourceAccess.allowed) {
+      throw new ApiError(403, "No access to this source");
+    }
+
+    const linkedSampleCount = Number(
+      getOne("SELECT COUNT(*) AS count FROM subsamples WHERE source_id = ?", sourceId)?.count || 0
+    );
+
+    withTransaction(() => {
+      exec("DELETE FROM sources WHERE id = ?", sourceId);
+    });
+
+    logAudit(ctx.user.id, "DELETE_SOURCE", "SOURCE", sourceId, {
+      confidentialId: source.confidential_id,
+      deletedSampleCount: linkedSampleCount,
+    });
+
+    return { message: "Source deleted" };
+  }
+);
+
 addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: SOURCE_MANAGER_ROLES }, async (ctx) => {
   const sourceId = Number(ctx.params.id);
   const source = getOne("SELECT id, created_by FROM sources WHERE id = ?", sourceId);
@@ -1557,6 +1749,7 @@ addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: SOURCE_MANAGER_
 
   const teamGrants = normalizeList(ctx.body.teamGrants);
   const userGrants = normalizeList(ctx.body.userGrants);
+  const deniedUserIds = normalizeDeniedUserIds(ctx.body.deniedUserIds);
   const existingTeamGrantIds = getAll(
     `SELECT subject_id
      FROM source_acl
@@ -1569,6 +1762,11 @@ addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: SOURCE_MANAGER_
   validateUserGrantsAgainstTeams(
     effectiveTeamGrantIds,
     userGrants,
+    source.created_by
+  );
+  validateDeniedUsersAgainstTeams(
+    effectiveTeamGrantIds,
+    deniedUserIds,
     source.created_by
   );
 
@@ -1622,8 +1820,18 @@ addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: SOURCE_MANAGER_
       );
     }
 
-    exec("DELETE FROM source_acl WHERE source_id = ? AND subject_type = 'USER'", sourceId);
     exec("DELETE FROM source_acl_exclusions WHERE source_id = ?", sourceId);
+    for (const userId of deniedUserIds) {
+      exec(
+        `INSERT INTO source_acl_exclusions (source_id, user_id)
+         VALUES (?, ?)
+         ON CONFLICT(source_id, user_id) DO NOTHING`,
+        sourceId,
+        userId
+      );
+    }
+
+    exec("DELETE FROM source_acl WHERE source_id = ? AND subject_type = 'USER'", sourceId);
     exec("DELETE FROM source_role_acl WHERE source_id = ?", sourceId);
     exec("DELETE FROM source_access_config WHERE source_id = ?", sourceId);
   });
@@ -1633,6 +1841,8 @@ addRoute("POST", "/api/sources/:id/grants", { auth: true, roles: SOURCE_MANAGER_
 });
 
 addRoute("GET", "/api/sources", { auth: true }, async (ctx) => {
+  const sourceTypeCode = ctx.query.sourceTypeCode ? normalizeSourceTypeCode(ctx.query.sourceTypeCode) : null;
+
   if (ctx.user.role === ROLES.ADMIN) {
     const rows = getAll(
       `SELECT s.id, s.confidential_id, s.title, s.description, s.created_at,
@@ -1655,26 +1865,34 @@ addRoute("GET", "/api/sources", { auth: true }, async (ctx) => {
        JOIN source_types st ON st.id = s.source_type_id
        JOIN users u ON u.id = s.created_by
        LEFT JOIN source_public_data spd ON spd.source_id = s.id
-       ORDER BY s.created_at DESC`
+       WHERE (? IS NULL OR st.code = ?)
+       ORDER BY s.created_at DESC`,
+      sourceTypeCode,
+      sourceTypeCode
     );
 
     return {
-      sources: rows.map((row) => ({
-        id: row.id,
-        confidentialId: row.confidential_id,
-        title: row.title,
-        description: row.description,
-        sourceType: row.source_type_name,
-        sourceTypeCode: row.source_type_code,
-        waypointId: row.waypoint_id || null,
-        waypointName: row.waypoint_name || null,
-        teamIds: parseCsvIntegers(row.source_team_ids),
-        teamNames: parseCsvStrings(row.source_team_names),
-        publicData: safeJsonParse(row.public_payload, {}),
-        structure: getSourceStructure(row.source_type_code),
-        createdBy: row.created_by,
-        createdAt: row.created_at,
-      })),
+      sources: rows.map((row) => {
+        const structure = getSourceStructure(row.source_type_code);
+        const publicData = stripLegacyMicroMatrixField(row.source_type_code, safeJsonParse(row.public_payload, {}));
+        return {
+          id: row.id,
+          confidentialId: row.confidential_id,
+          title: row.title,
+          description: row.description,
+          sourceType: row.source_type_name,
+          sourceTypeCode: row.source_type_code,
+          waypointId: row.waypoint_id || null,
+          waypointName: row.waypoint_name || null,
+          teamIds: parseCsvIntegers(row.source_team_ids),
+          teamNames: parseCsvStrings(row.source_team_names),
+          publicData,
+          linkedSources: resolveStructuredSourceLinks(ctx.user, publicData, structure.publicFields),
+          structure,
+          createdBy: row.created_by,
+          createdAt: row.created_at,
+        };
+      }),
     };
   }
 
@@ -1701,30 +1919,43 @@ addRoute("GET", "/api/sources", { auth: true }, async (ctx) => {
      LEFT JOIN source_public_data spd ON spd.source_id = s.id
      LEFT JOIN source_user_access sua
        ON sua.source_id = s.id AND sua.user_id = ?
-     WHERE s.created_by = ? OR sua.id IS NOT NULL
+     LEFT JOIN source_acl sat
+       ON sat.source_id = s.id AND sat.subject_type = 'TEAM'
+     LEFT JOIN team_memberships stm
+       ON stm.team_id = sat.subject_id AND stm.user_id = ?
+     WHERE (? IS NULL OR st.code = ?)
+       AND (s.created_by = ? OR sua.id IS NOT NULL OR stm.id IS NOT NULL)
      ORDER BY s.created_at DESC`,
     ctx.user.id,
+    ctx.user.id,
+    sourceTypeCode,
+    sourceTypeCode,
     ctx.user.id
   );
 
   const visibleRows = rows.filter((row) => getSourceAccess(ctx.user, row.id).allowed);
   return {
-    sources: visibleRows.map((row) => ({
-      id: row.id,
-      confidentialId: row.confidential_id,
-      title: row.title,
-      description: row.description,
-      sourceType: row.source_type_name,
-      sourceTypeCode: row.source_type_code,
-      waypointId: row.waypoint_id || null,
-      waypointName: row.waypoint_name || null,
-      teamIds: parseCsvIntegers(row.source_team_ids),
-      teamNames: parseCsvStrings(row.source_team_names),
-      publicData: safeJsonParse(row.public_payload, {}),
-      structure: getSourceStructure(row.source_type_code),
-      createdBy: row.created_by,
-      createdAt: row.created_at,
-    })),
+    sources: visibleRows.map((row) => {
+      const structure = getSourceStructure(row.source_type_code);
+      const publicData = stripLegacyMicroMatrixField(row.source_type_code, safeJsonParse(row.public_payload, {}));
+      return {
+        id: row.id,
+        confidentialId: row.confidential_id,
+        title: row.title,
+        description: row.description,
+        sourceType: row.source_type_name,
+        sourceTypeCode: row.source_type_code,
+        waypointId: row.waypoint_id || null,
+        waypointName: row.waypoint_name || null,
+        teamIds: parseCsvIntegers(row.source_team_ids),
+        teamNames: parseCsvStrings(row.source_team_names),
+        publicData,
+        linkedSources: resolveStructuredSourceLinks(ctx.user, publicData, structure.publicFields),
+        structure,
+        createdBy: row.created_by,
+        createdAt: row.created_at,
+      };
+    }),
   };
 });
 
@@ -1735,7 +1966,7 @@ addRoute("GET", "/api/sources/:id", { auth: true }, async (ctx) => {
     throw new ApiError(403, "You are not allowed to access this source");
   }
 
-  const source = getSafeSource(sourceId, sourceAccess.canViewSensitive);
+  const source = getSafeSource(ctx.user, sourceId, sourceAccess.canViewSensitive);
   if (!source) {
     throw new ApiError(404, "Source not found");
   }
@@ -1755,6 +1986,7 @@ addRoute("GET", "/api/sources/:id", { auth: true }, async (ctx) => {
   return {
     source,
     grants,
+    excludedUserIds: getSourceExcludedUserIds(sourceId),
     canViewSensitive: sourceAccess.canViewSensitive || ctx.user.role === ROLES.ADMIN,
   };
 });
@@ -1804,14 +2036,12 @@ addRoute("GET", "/api/sources/:id/experiments", { auth: true }, async (ctx) => {
                   SUM(CASE WHEN se.status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed_count
            FROM experiments e
            JOIN teams t ON t.id = e.team_id
-           JOIN team_memberships tm ON tm.team_id = e.team_id AND tm.user_id = ?
            LEFT JOIN experiment_templates et ON et.id = e.template_id
            JOIN subsample_experiments se ON se.experiment_id = e.id
            JOIN subsamples ss ON ss.id = se.subsample_id
            WHERE ss.source_id = ?
            GROUP BY e.id, e.name, e.status, e.updated_at, t.id, t.name, et.id, et.name
            ORDER BY e.updated_at DESC, e.id DESC`,
-          ctx.user.id,
           sourceId
         );
 
@@ -1880,8 +2110,13 @@ function listSamples(user) {
          ON tm.team_id = ss.team_id AND tm.user_id = ?
        LEFT JOIN source_user_access sua
          ON sua.source_id = s.id AND sua.user_id = ?
-       WHERE tm.id IS NOT NULL OR sua.id IS NOT NULL OR s.created_by = ?
+       LEFT JOIN source_acl sat
+         ON sat.source_id = s.id AND sat.subject_type = 'TEAM'
+       LEFT JOIN team_memberships stm
+         ON stm.team_id = sat.subject_id AND stm.user_id = ?
+       WHERE tm.id IS NOT NULL OR sua.id IS NOT NULL OR stm.id IS NOT NULL OR s.created_by = ?
        ORDER BY ss.created_at DESC`,
+      user.id,
       user.id,
       user.id,
       user.id
@@ -2043,6 +2278,37 @@ function updateSample(ctx, sampleId) {
   };
 }
 
+function deleteSample(ctx, sampleId) {
+  if (!Number.isInteger(sampleId)) {
+    throw new ApiError(400, "Invalid sample id");
+  }
+
+  const existing = getOne("SELECT * FROM subsamples WHERE id = ?", sampleId);
+  if (!existing) {
+    throw new ApiError(404, "Sample not found");
+  }
+
+  const sampleAccess = getSubsampleAccess(ctx.user, sampleId);
+  if (!sampleAccess.allowed) {
+    throw new ApiError(403, "No access to sample");
+  }
+
+  const assignmentCount = Number(
+    getOne("SELECT COUNT(*) AS count FROM subsample_experiments WHERE subsample_id = ?", sampleId)?.count || 0
+  );
+
+  withTransaction(() => {
+    exec("DELETE FROM subsamples WHERE id = ?", sampleId);
+  });
+
+  logAudit(ctx.user.id, "DELETE_SAMPLE", "SAMPLE", sampleId, {
+    sourceId: existing.source_id,
+    assignmentCount,
+  });
+
+  return { message: "Sample deleted" };
+}
+
 addRoute(
   "POST",
   "/api/sources/:id/subsamples",
@@ -2080,6 +2346,13 @@ addRoute(
   "/api/samples/:id",
   { auth: true, roles: LAB_OPERATOR_ROLES },
   async (ctx) => updateSample(ctx, Number(ctx.params.id))
+);
+
+addRoute(
+  "DELETE",
+  "/api/samples/:id",
+  { auth: true, roles: LAB_OPERATOR_ROLES },
+  async (ctx) => deleteSample(ctx, parseId(ctx.params.id, "sampleId"))
 );
 
 addRoute(
@@ -2171,6 +2444,7 @@ function getExperimentByIdForUser(user, experimentId) {
   const row = getOne(
     `SELECT e.id, e.source_type_code, e.team_id, e.template_id, e.name, e.protocol, e.status,
             e.created_at, e.updated_at,
+            e.created_by,
             t.name AS team_name,
             et.name AS template_name,
             creator.username AS created_by_username,
@@ -2188,7 +2462,31 @@ function getExperimentByIdForUser(user, experimentId) {
     throw new ApiError(404, "Experiment not found");
   }
 
-  if (user.role !== ROLES.ADMIN && !canUserAccessTeam(user, row.team_id)) {
+  if (user.role === ROLES.ADMIN) {
+    return row;
+  }
+
+  if (Number(row.created_by) === Number(user.id)) {
+    return row;
+  }
+
+  const sourceIds = getAll(
+    `SELECT DISTINCT ss.source_id
+     FROM subsample_experiments se
+     JOIN subsamples ss ON ss.id = se.subsample_id
+     WHERE se.experiment_id = ?`,
+    experimentId
+  ).map((item) => Number(item.source_id));
+
+  if (sourceIds.length > 0) {
+    const hasVisibleSource = sourceIds.some((sourceId) => getSourceAccess(user, sourceId).allowed);
+    if (!hasVisibleSource) {
+      throw new ApiError(403, "No access to experiment");
+    }
+    return row;
+  }
+
+  if (!canUserAccessTeam(user, row.team_id)) {
     throw new ApiError(403, "No access to experiment");
   }
 
@@ -2510,61 +2808,84 @@ addRoute("PATCH", "/api/experiments/:id", { auth: true, roles: EXPERIMENT_EDITOR
   return { experiment: serializeExperiment(updated) };
 });
 
+addRoute(
+  "DELETE",
+  "/api/experiments/:id",
+  { auth: true, roles: EXPERIMENT_EDITOR_ROLES },
+  async (ctx) => {
+    const experimentId = parseId(ctx.params.id, "experimentId");
+    const existing = getExperimentByIdForUser(ctx.user, experimentId);
+
+    const assignmentIds = getAll(
+      `SELECT id
+       FROM subsample_experiments
+       WHERE experiment_id = ?`,
+      experimentId
+    ).map((row) => Number(row.id));
+
+    withTransaction(() => {
+      if (assignmentIds.length) {
+        const placeholders = assignmentIds.map(() => "?").join(", ");
+        exec(
+          `DELETE FROM results
+           WHERE subsample_experiment_id IN (${placeholders})`,
+          ...assignmentIds
+        );
+      }
+      exec("DELETE FROM subsample_experiments WHERE experiment_id = ?", experimentId);
+      exec("DELETE FROM experiments WHERE id = ?", experimentId);
+    });
+
+    logAudit(ctx.user.id, "DELETE_EXPERIMENT", "EXPERIMENT", experimentId, {
+      name: existing.name,
+      assignmentCount: assignmentIds.length,
+    });
+
+    return { message: "Experiment deleted" };
+  }
+);
+
 addRoute("GET", "/api/experiments", { auth: true }, async (ctx) => {
   const sourceTypeCode = ctx.query.sourceTypeCode ? normalizeSourceTypeCode(ctx.query.sourceTypeCode) : null;
 
-  const rows =
-    ctx.user.role === ROLES.ADMIN
-      ? getAll(
-          `SELECT e.id, e.source_type_code, e.team_id, e.template_id, e.name, e.protocol, e.status,
-                  e.created_at, e.updated_at,
-                  t.name AS team_name,
-                  et.name AS template_name,
-                  creator.username AS created_by_username,
-                  updater.username AS updated_by_username,
-                  COALESCE(ac.assignment_count, 0) AS assignment_count
-           FROM experiments e
-           JOIN teams t ON t.id = e.team_id
-           LEFT JOIN experiment_templates et ON et.id = e.template_id
-           JOIN users creator ON creator.id = e.created_by
-           LEFT JOIN users updater ON updater.id = e.updated_by
-           LEFT JOIN (
-             SELECT experiment_id, COUNT(*) AS assignment_count
-             FROM subsample_experiments
-             GROUP BY experiment_id
-           ) ac ON ac.experiment_id = e.id
-           WHERE (? IS NULL OR e.source_type_code = ?)
-           ORDER BY e.updated_at DESC, e.id DESC`,
-          sourceTypeCode,
-          sourceTypeCode
-        )
-      : getAll(
-          `SELECT e.id, e.source_type_code, e.team_id, e.template_id, e.name, e.protocol, e.status,
-                  e.created_at, e.updated_at,
-                  t.name AS team_name,
-                  et.name AS template_name,
-                  creator.username AS created_by_username,
-                  updater.username AS updated_by_username,
-                  COALESCE(ac.assignment_count, 0) AS assignment_count
-           FROM experiments e
-           JOIN teams t ON t.id = e.team_id
-           JOIN team_memberships tm ON tm.team_id = e.team_id AND tm.user_id = ?
-           LEFT JOIN experiment_templates et ON et.id = e.template_id
-           JOIN users creator ON creator.id = e.created_by
-           LEFT JOIN users updater ON updater.id = e.updated_by
-           LEFT JOIN (
-             SELECT experiment_id, COUNT(*) AS assignment_count
-             FROM subsample_experiments
-             GROUP BY experiment_id
-           ) ac ON ac.experiment_id = e.id
-           WHERE (? IS NULL OR e.source_type_code = ?)
-           ORDER BY e.updated_at DESC, e.id DESC`,
-          ctx.user.id,
-          sourceTypeCode,
-          sourceTypeCode
-        );
+  const rows = getAll(
+    `SELECT e.id, e.source_type_code, e.team_id, e.template_id, e.name, e.protocol, e.status,
+            e.created_at, e.updated_at,
+            e.created_by,
+            t.name AS team_name,
+            et.name AS template_name,
+            creator.username AS created_by_username,
+            updater.username AS updated_by_username,
+            COALESCE(ac.assignment_count, 0) AS assignment_count
+     FROM experiments e
+     JOIN teams t ON t.id = e.team_id
+     LEFT JOIN experiment_templates et ON et.id = e.template_id
+     JOIN users creator ON creator.id = e.created_by
+     LEFT JOIN users updater ON updater.id = e.updated_by
+     LEFT JOIN (
+       SELECT experiment_id, COUNT(*) AS assignment_count
+       FROM subsample_experiments
+       GROUP BY experiment_id
+     ) ac ON ac.experiment_id = e.id
+     WHERE (? IS NULL OR e.source_type_code = ?)
+     ORDER BY e.updated_at DESC, e.id DESC`,
+    sourceTypeCode,
+    sourceTypeCode
+  );
 
-  return { experiments: rows.map(serializeExperiment) };
+  const visibleRows =
+    ctx.user.role === ROLES.ADMIN
+      ? rows
+      : rows.filter((row) => {
+          try {
+            getExperimentByIdForUser(ctx.user, row.id);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+
+  return { experiments: visibleRows.map(serializeExperiment) };
 });
 
 addRoute("GET", "/api/experiments/:id/assignments", { auth: true }, async (ctx) => {
@@ -2592,9 +2913,14 @@ addRoute("GET", "/api/experiments/:id/assignments", { auth: true }, async (ctx) 
     experimentId
   );
 
+  const visibleRows =
+    ctx.user.role === ROLES.ADMIN
+      ? rows
+      : rows.filter((row) => getSourceAccess(ctx.user, row.source_id).allowed);
+
   return {
-    experiment: serializeExperiment({ ...experiment, assignment_count: rows.length }),
-    assignments: rows.map((row) => ({
+    experiment: serializeExperiment({ ...experiment, assignment_count: visibleRows.length }),
+    assignments: visibleRows.map((row) => ({
       id: row.id,
       subsampleId: row.subsample_id,
       experimentId: row.experiment_id,
@@ -2872,6 +3198,11 @@ const server = http.createServer(async (req, res) => {
     "Access-Control-Allow-Headers",
     "Content-Type, Authorization, X-API-Token, X-HTTP-Method-Override, X-Backup-Name, X-Backup-Label"
   );
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
 
   if (req.method === "OPTIONS") {
     res.writeHead(204);
@@ -2879,7 +3210,13 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+  } catch {
+    sendJson(res, 400, { error: "Bad Request" });
+    return;
+  }
   const pathname = parsedUrl.pathname;
   const effectiveMethod = resolveEffectiveMethod(req, parsedUrl);
 
@@ -2982,6 +3319,6 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`CTMA LIMS server running at http://localhost:${PORT}`);
+server.listen(PORT, BIND_HOST, () => {
+  console.log(`CTMA LIMS server running at http://${BIND_HOST}:${PORT}`);
 });

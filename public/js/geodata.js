@@ -318,6 +318,26 @@ function focusWaypointOnMap(waypointId, zoom = FOCUS_WAYPOINT_ZOOM) {
   marker.openPopup();
 }
 
+function centerMapOnDefaultWaypoint(waypoints) {
+  if (!state.map || !Array.isArray(waypoints) || !waypoints.length) {
+    return;
+  }
+
+  const preferredWaypoint =
+    waypoints.find((waypoint) => waypoint.id === state.selectedWaypointId) || waypoints[0];
+  const lat = Number(preferredWaypoint.latitude);
+  const lon = Number(preferredWaypoint.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+    return;
+  }
+
+  state.map.setView([lat, lon], SINGLE_WAYPOINT_ZOOM);
+  const marker = state.markerById.get(preferredWaypoint.id);
+  if (marker) {
+    marker.openPopup();
+  }
+}
+
 function renderPanels() {
   const showGeo = isMosquitoMode();
   els.panel.classList.toggle("hidden", !showGeo);
@@ -360,11 +380,9 @@ function renderMap() {
 
   els.mapEmpty.classList.add("hidden");
 
-  const bounds = [];
   for (const waypoint of waypoints) {
     const lat = Number(waypoint.latitude);
     const lon = Number(waypoint.longitude);
-    bounds.push([lat, lon]);
 
     const selected = waypoint.id === state.selectedWaypointId;
     const teamColor = getTeamColorSpec(waypoint.teamId);
@@ -386,12 +404,7 @@ function renderMap() {
   }
 
   if (!state.hasAutoFit) {
-    if (waypoints.length === 1) {
-      const [lat, lon] = bounds[0];
-      state.map.setView([lat, lon], SINGLE_WAYPOINT_ZOOM);
-    } else {
-      state.map.fitBounds(bounds, { padding: [32, 32], maxZoom: 12 });
-    }
+    centerMapOnDefaultWaypoint(waypoints);
     state.hasAutoFit = true;
   }
 }

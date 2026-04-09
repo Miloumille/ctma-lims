@@ -73,7 +73,7 @@ export function registerAuthAdminRoutes(deps) {
 
   function listAdminUsers() {
     const rows = getAll(
-      `SELECT u.id, u.username, u.full_name, u.email, u.role, u.status,
+      `SELECT u.id, u.username, u.full_name, u.email, u.role, u.status, u.force_password_change,
               u.approved_at, u.created_at,
               approver.username AS approved_by_username
        FROM users u
@@ -92,6 +92,7 @@ export function registerAuthAdminRoutes(deps) {
         email: row.email,
         role: row.role,
         status: row.status,
+        forcePasswordChange: Boolean(row.force_password_change),
         approvedAt: row.approved_at || null,
         approvedBy: row.approved_by_username || null,
         createdAt: row.created_at,
@@ -103,7 +104,7 @@ export function registerAuthAdminRoutes(deps) {
 
   function getAdminUserDetails(userId) {
     const row = getOne(
-      `SELECT u.id, u.username, u.full_name, u.email, u.role, u.status,
+      `SELECT u.id, u.username, u.full_name, u.email, u.role, u.status, u.force_password_change,
               u.approved_at, u.created_at,
               approver.username AS approved_by_username
        FROM users u
@@ -123,11 +124,45 @@ export function registerAuthAdminRoutes(deps) {
       email: row.email,
       role: row.role,
       status: row.status,
+      forcePasswordChange: Boolean(row.force_password_change),
       approvedAt: row.approved_at || null,
       approvedBy: row.approved_by_username || null,
       createdAt: row.created_at,
       teams: getAdminUserTeamMemberships(row.id),
     };
+  }
+
+  function getTeamsNeedingLeadHandover(userId) {
+    const leadTeams = getAll(
+      `SELECT t.id, t.name
+       FROM team_memberships tm
+       JOIN teams t ON t.id = tm.team_id
+       WHERE tm.user_id = ? AND tm.membership_role = 'LEAD'
+       ORDER BY LOWER(t.name) ASC, t.id ASC`,
+      userId
+    );
+
+    const teamsNeedingHandover = [];
+    for (const team of leadTeams) {
+      const otherLeadCount = Number(
+        getOne(
+          `SELECT COUNT(*) AS count
+           FROM team_memberships
+           WHERE team_id = ? AND membership_role = 'LEAD' AND user_id <> ?`,
+          team.id,
+          userId
+        )?.count || 0
+      );
+
+      if (otherLeadCount <= 0) {
+        teamsNeedingHandover.push({
+          teamId: team.id,
+          teamName: team.name,
+        });
+      }
+    }
+
+    return teamsNeedingHandover;
   }
 
   function validateAdminManagedMemberships(userId, teamMemberships) {
@@ -175,6 +210,31 @@ export function registerAuthAdminRoutes(deps) {
     }
 
     return memberships;
+  }
+
+  function validateAdminCreatedMemberships(teamMemberships) {
+    const memberships = [];
+    const seenTeamIds = new Set();
+
+    for (const rawMembership of normalizeList(teamMemberships)) {
+      const teamId = parseId(rawMembership?.teamId, "teamId");
+      if (seenTeamIds.has(teamId)) {
+        throw new ApiError(400, `Duplicate team membership for team ${teamId}`);
+      }
+      seenTeamIds.add(teamId);
+      assertTeamExists(teamId);
+      memberships.push({
+        teamId,
+        membershipRole: normalizeMembershipRole(rawMembership?.membershipRole, "MEMBER"),
+      });
+    }
+
+    return memberships;
+  }
+
+  function generateTemporaryPassword() {
+    const randomPart = generateSessionToken().replace(/[^a-zA-Z0-9]/g, "").slice(0, 10);
+    return `Ctma!${randomPart}9A`;
   }
 
   function listApiTokensForUser(userId, includeRevoked = false) {
@@ -272,11 +332,15 @@ export function registerAuthAdminRoutes(deps) {
 
     const created = getOne("SELECT * FROM users WHERE username = ?", body.username.trim());
     logAudit(null, "REGISTER", "USER", created.id, { requestedRole: userRoleRequest });
-    await mailService?.sendRegistrationPending({
-      to: created.email,
-      fullName: created.full_name,
-      username: created.username,
-    });
+    try {
+      await mailService?.sendRegistrationPending({
+        to: created.email,
+        fullName: created.full_name,
+        username: created.username,
+      });
+    } catch {
+      // Registration should not fail if SMTP delivery fails.
+    }
 
     return {
       message: "Account created. An admin must approve it before login.",
@@ -436,12 +500,16 @@ export function registerAuthAdminRoutes(deps) {
       plusHoursIso(mailService?.resetTtlHours || 2)
     );
 
-    await mailService?.sendPasswordReset({
-      to: user.email,
-      fullName: user.full_name,
-      username: user.username,
-      token,
-    });
+    try {
+      await mailService?.sendPasswordReset({
+        to: user.email,
+        fullName: user.full_name,
+        username: user.username,
+        token,
+      });
+    } catch {
+      // Keep generic reset response even if SMTP delivery fails.
+    }
 
     logAudit(user.id, "REQUEST_PASSWORD_RESET", "USER", user.id, {});
     return {
@@ -472,17 +540,25 @@ export function registerAuthAdminRoutes(deps) {
     }
 
     withTransaction(() => {
-      exec("UPDATE users SET password_hash = ? WHERE id = ?", hashPassword(newPassword), resetRow.user_id);
+    exec(
+      "UPDATE users SET password_hash = ?, force_password_change = 0 WHERE id = ?",
+      hashPassword(newPassword),
+      resetRow.user_id
+    );
       exec("UPDATE password_reset_tokens SET used_at = ? WHERE id = ?", nowIso(), resetRow.id);
       exec("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", nowIso(), resetRow.user_id);
       exec("UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", nowIso(), resetRow.user_id);
     });
 
-    await mailService?.sendPasswordChanged({
-      to: resetRow.email,
-      fullName: resetRow.full_name,
-      username: resetRow.username,
-    });
+    try {
+      await mailService?.sendPasswordChanged({
+        to: resetRow.email,
+        fullName: resetRow.full_name,
+        username: resetRow.username,
+      });
+    } catch {
+      // Password reset should still succeed if SMTP delivery fails.
+    }
 
     logAudit(resetRow.user_id, "RESET_PASSWORD", "USER", resetRow.user_id, {});
     return { message: "Password updated" };
@@ -565,13 +641,21 @@ export function registerAuthAdminRoutes(deps) {
       throw new ApiError(401, "Current password is incorrect");
     }
 
-    exec("UPDATE users SET password_hash = ? WHERE id = ?", hashPassword(newPassword), ctx.user.id);
+    exec(
+      "UPDATE users SET password_hash = ?, force_password_change = 0 WHERE id = ?",
+      hashPassword(newPassword),
+      ctx.user.id
+    );
     logAudit(ctx.user.id, "CHANGE_PASSWORD", "USER", ctx.user.id);
-    await mailService?.sendPasswordChanged({
-      to: user.email,
-      fullName: user.full_name,
-      username: user.username,
-    });
+    try {
+      await mailService?.sendPasswordChanged({
+        to: user.email,
+        fullName: user.full_name,
+        username: user.username,
+      });
+    } catch {
+      // Password change should still succeed if SMTP delivery fails.
+    }
 
     return { message: "Password updated" };
   });
@@ -616,6 +700,90 @@ export function registerAuthAdminRoutes(deps) {
 
   addRoute("GET", "/api/admin/users", { auth: true, roles: ADMIN_ONLY_ROLES }, async () => {
     return { users: listAdminUsers() };
+  });
+
+  addRoute("POST", "/api/admin/users", { auth: true, roles: ADMIN_ONLY_ROLES }, async (ctx) => {
+    const username = String(ctx.body.username || "").trim();
+    const fullName = String(ctx.body.fullName || "").trim();
+    const email = normalizeAdminManagedEmail(ctx.body.email, null);
+    const role = String(ctx.body.role || ROLES.TECHNICIAN).trim().toUpperCase();
+    const teamMemberships = validateAdminCreatedMemberships(ctx.body.teamMemberships);
+
+    validateUsername(username);
+    if (!fullName) {
+      throw new ApiError(400, "fullName is required");
+    }
+    if (!email) {
+      throw new ApiError(400, "email is required");
+    }
+    validateRole(role, true);
+
+    const conflictingUsername = getOne("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", username);
+    if (conflictingUsername) {
+      throw new ApiError(409, "Username already exists");
+    }
+    const conflictingEmail = getOne("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", email);
+    if (conflictingEmail) {
+      throw new ApiError(409, "Email already exists");
+    }
+
+    const temporaryPassword = generateTemporaryPassword();
+
+    withTransaction(() => {
+      exec(
+        `INSERT INTO users (
+           username, full_name, email, password_hash, role, status, force_password_change, approved_by, approved_at
+         ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?)`,
+        username,
+        fullName,
+        email,
+        hashPassword(temporaryPassword),
+        role,
+        ctx.user.id,
+        nowIso()
+      );
+
+      const created = getOne("SELECT id FROM users WHERE username = ?", username);
+      for (const membership of teamMemberships) {
+        exec(
+          `INSERT INTO team_memberships (user_id, team_id, membership_role)
+           VALUES (?, ?, ?)`,
+          created.id,
+          membership.teamId,
+          membership.membershipRole
+        );
+      }
+    });
+
+    const createdUser = getOne("SELECT * FROM users WHERE username = ?", username);
+    logAudit(ctx.user.id, "ADMIN_CREATE_USER", "USER", createdUser.id, {
+      role,
+      invited: true,
+      teamMemberships: teamMemberships.length,
+    });
+
+    let emailSent = false;
+    let emailError = null;
+    try {
+      const mailResult = await mailService?.sendAdminCreatedAccountInvite({
+        to: createdUser.email,
+        fullName: createdUser.full_name,
+        username: createdUser.username,
+        role: createdUser.role,
+        temporaryPassword,
+      });
+      emailSent = Boolean(mailResult?.sent);
+    } catch (error) {
+      emailError = error?.message || "Invite email delivery failed";
+    }
+
+    return {
+      message: emailSent ? "Account created and invite email sent" : "Account created, but invite email could not be sent",
+      user: getAdminUserDetails(createdUser.id),
+      temporaryPassword,
+      emailSent,
+      emailError,
+    };
   });
 
   addRoute("GET", "/api/admin/api-tokens", { auth: true, roles: ADMIN_ONLY_ROLES }, async (ctx) => {
@@ -709,6 +877,89 @@ export function registerAuthAdminRoutes(deps) {
     };
   });
 
+  addRoute("DELETE", "/api/admin/users/:id", { auth: true, roles: ADMIN_ONLY_ROLES }, async (ctx) => {
+    const userId = parseId(ctx.params.id, "userId");
+    const user = getOne("SELECT * FROM users WHERE id = ?", userId);
+    if (!user) {
+      throw new ApiError(404, "User not found");
+    }
+
+    if (user.id === ctx.user.id) {
+      throw new ApiError(400, "You cannot delete your own account");
+    }
+
+    if (user.role === ROLES.ADMIN) {
+      const remainingActiveAdminCount = Number(
+        getOne(
+          "SELECT COUNT(*) AS count FROM users WHERE role = ? AND status = 'ACTIVE' AND id <> ?",
+          ROLES.ADMIN,
+          userId
+        )?.count || 0
+      );
+
+      if (remainingActiveAdminCount <= 0) {
+        throw new ApiError(400, "Cannot delete the last active admin account");
+      }
+    }
+
+    const teamsNeedingHandover = getTeamsNeedingLeadHandover(userId);
+
+    withTransaction(() => {
+      exec("UPDATE users SET approved_by = NULL WHERE approved_by = ?", userId);
+      exec("UPDATE audit_logs SET actor_user_id = NULL WHERE actor_user_id = ?", userId);
+
+      exec("UPDATE teams SET created_by = ? WHERE created_by = ?", ctx.user.id, userId);
+      exec("UPDATE sources SET created_by = ? WHERE created_by = ?", ctx.user.id, userId);
+      exec("UPDATE subsamples SET created_by = ? WHERE created_by = ?", ctx.user.id, userId);
+      exec("UPDATE experiments SET created_by = ? WHERE created_by = ?", ctx.user.id, userId);
+      exec("UPDATE experiments SET updated_by = NULL WHERE updated_by = ?", userId);
+      exec("UPDATE experiment_templates SET created_by = ? WHERE created_by = ?", ctx.user.id, userId);
+      exec("UPDATE experiment_templates SET updated_by = NULL WHERE updated_by = ?", userId);
+      exec("UPDATE subsample_experiments SET assigned_by = ? WHERE assigned_by = ?", ctx.user.id, userId);
+      exec("UPDATE results SET recorded_by = ? WHERE recorded_by = ?", ctx.user.id, userId);
+      exec("UPDATE waypoints SET created_by = ? WHERE created_by = ?", ctx.user.id, userId);
+      exec("UPDATE waypoints SET updated_by = NULL WHERE updated_by = ?", userId);
+
+      exec("UPDATE mosquito_species SET created_by = NULL WHERE created_by = ?", userId);
+      exec("UPDATE mosquito_species SET updated_by = NULL WHERE updated_by = ?", userId);
+      exec("UPDATE mosquito_subspecies SET created_by = NULL WHERE created_by = ?", userId);
+      exec("UPDATE mosquito_subspecies SET updated_by = NULL WHERE updated_by = ?", userId);
+      exec("UPDATE mosquito_identification_methods SET created_by = NULL WHERE created_by = ?", userId);
+      exec("UPDATE mosquito_identification_methods SET updated_by = NULL WHERE updated_by = ?", userId);
+
+      for (const team of teamsNeedingHandover) {
+        exec(
+          `INSERT INTO team_memberships (user_id, team_id, membership_role)
+           VALUES (?, ?, 'LEAD')
+           ON CONFLICT(user_id, team_id) DO UPDATE SET membership_role = 'LEAD'`,
+          ctx.user.id,
+          team.teamId
+        );
+      }
+
+      exec("DELETE FROM source_acl WHERE subject_type = 'USER' AND subject_id = ?", userId);
+      exec("DELETE FROM users WHERE id = ?", userId);
+    });
+
+    logAudit(ctx.user.id, "ADMIN_DELETE_USER", "USER", userId, {
+      deletedUsername: user.username,
+      deletedRole: user.role,
+      deletedStatus: user.status,
+      handedOverTeamLeads: teamsNeedingHandover.map((team) => ({
+        teamId: team.teamId,
+        teamName: team.teamName,
+      })),
+    });
+
+    return {
+      message: "User deleted",
+      deletedUser: {
+        id: user.id,
+        username: user.username,
+      },
+    };
+  });
+
   addRoute("PATCH", "/api/admin/users/:id", { auth: true, roles: ADMIN_ONLY_ROLES }, async (ctx) => {
     const userId = parseId(ctx.params.id, "userId");
     const existing = getOne("SELECT * FROM users WHERE id = ?", userId);
@@ -789,7 +1040,11 @@ export function registerAuthAdminRoutes(deps) {
       );
 
       if (newPassword) {
-        exec("UPDATE users SET password_hash = ? WHERE id = ?", hashPassword(newPassword), userId);
+        exec(
+          "UPDATE users SET password_hash = ?, force_password_change = 1 WHERE id = ?",
+          hashPassword(newPassword),
+          userId
+        );
         exec("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", nowIso(), userId);
         exec("UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", nowIso(), userId);
       }
@@ -817,11 +1072,16 @@ export function registerAuthAdminRoutes(deps) {
 
     const updatedUser = getAdminUserDetails(userId);
     if (newPassword) {
-      await mailService?.sendAdminPasswordResetNotice({
-        to: updatedUser.email,
-        fullName: updatedUser.fullName,
-        username: updatedUser.username,
-      });
+      try {
+        await mailService?.sendAdminPasswordResetNotice({
+          to: updatedUser.email,
+          fullName: updatedUser.fullName,
+          username: updatedUser.username,
+          temporaryPassword: newPassword,
+        });
+      } catch {
+        // Do not fail the admin password update if SMTP delivery fails.
+      }
     }
 
     return { user: updatedUser };
@@ -852,12 +1112,16 @@ export function registerAuthAdminRoutes(deps) {
     );
 
     logAudit(ctx.user.id, "APPROVE_USER", "USER", userId, { role: requestedRole });
-    await mailService?.sendAccountApproved({
-      to: user.email,
-      fullName: user.full_name,
-      username: user.username,
-      role: requestedRole,
-    });
+    try {
+      await mailService?.sendAccountApproved({
+        to: user.email,
+        fullName: user.full_name,
+        username: user.username,
+        role: requestedRole,
+      });
+    } catch {
+      // Approval should still succeed if SMTP delivery fails.
+    }
     return { message: "User approved" };
   });
 
@@ -874,11 +1138,15 @@ export function registerAuthAdminRoutes(deps) {
 
     exec("UPDATE users SET status = 'REJECTED', approved_by = ?, approved_at = ? WHERE id = ?", ctx.user.id, nowIso(), userId);
     logAudit(ctx.user.id, "REJECT_USER", "USER", userId);
-    await mailService?.sendAccountRejected({
-      to: user.email,
-      fullName: user.full_name,
-      username: user.username,
-    });
+    try {
+      await mailService?.sendAccountRejected({
+        to: user.email,
+        fullName: user.full_name,
+        username: user.username,
+      });
+    } catch {
+      // Rejection should still succeed if SMTP delivery fails.
+    }
     return { message: "User rejected" };
   });
 }

@@ -56,6 +56,55 @@
         <section class="panel">
           <div class="sample-toolbar">
             <div>
+              <h2>Add Account</h2>
+              <p class="muted">Create an active account, assign teams, and send a login email with a temporary password.</p>
+            </div>
+          </div>
+
+          <form id="admin-create-user-form" class="form-grid compact">
+            <div class="grid-2">
+              <label>
+                Username
+                <input name="username" required />
+              </label>
+              <label>
+                Full name
+                <input name="fullName" required />
+              </label>
+            </div>
+
+            <div class="grid-2">
+              <label>
+                Email
+                <input name="email" type="email" required />
+              </label>
+              <label>
+                Role
+                <select name="role">
+                  <option value="TECHNICIAN">Technician</option>
+                  <option value="SCIENTIST">Scientist</option>
+                  <option value="MANAGER">Manager</option>
+                  <option value="ADMIN">Admin</option>
+                </select>
+              </label>
+            </div>
+
+            <section class="grant-box">
+              <h3>Team Memberships</h3>
+              <div id="admin-create-user-teams" class="admin-team-grid"></div>
+            </section>
+
+            <div class="actions-row">
+              <button id="admin-create-user-btn" class="btn" type="submit">Create Account And Send Email</button>
+            </div>
+          </form>
+
+          <div id="admin-created-account-panel" class="token-created-panel hidden"></div>
+        </section>
+
+        <section class="panel">
+          <div class="sample-toolbar">
+            <div>
               <h2>Accounts</h2>
             </div>
             <div class="sample-actions">
@@ -181,8 +230,40 @@
 
             <div class="actions-row">
               <button id="admin-user-save-btn" class="btn" type="submit">Save Account</button>
+              <button id="admin-user-delete-btn" class="btn ghost danger" type="button">Delete Account</button>
             </div>
           </form>
+        </section>
+
+        <section class="panel">
+          <div class="sample-toolbar">
+            <div>
+              <h2>All API Keys</h2>
+            </div>
+            <div class="sample-actions">
+              <div class="search-field">
+                <span class="search-field-icon" aria-hidden="true">⌕</span>
+                <input id="admin-token-query" placeholder="Search keys in all columns" />
+              </div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Owner</th>
+                  <th>Name</th>
+                  <th>Prefix</th>
+                  <th>Created</th>
+                  <th>Expires</th>
+                  <th>Last Used</th>
+                  <th>Status</th>
+                  <th data-nosort="1">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="admin-token-list"></tbody>
+            </table>
+          </div>
         </section>
 
         <section class="panel">
@@ -228,37 +309,6 @@
                 </tr>
               </thead>
               <tbody id="admin-backup-list"></tbody>
-            </table>
-          </div>
-        </section>
-
-        <section class="panel">
-          <div class="sample-toolbar">
-            <div>
-              <h2>All API Keys</h2>
-            </div>
-            <div class="sample-actions">
-              <div class="search-field">
-                <span class="search-field-icon" aria-hidden="true">⌕</span>
-                <input id="admin-token-query" placeholder="Search keys in all columns" />
-              </div>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Owner</th>
-                  <th>Name</th>
-                  <th>Prefix</th>
-                  <th>Created</th>
-                  <th>Expires</th>
-                  <th>Last Used</th>
-                  <th>Status</th>
-                  <th data-nosort="1">Actions</th>
-                </tr>
-              </thead>
-              <tbody id="admin-token-list"></tbody>
             </table>
           </div>
         </section>

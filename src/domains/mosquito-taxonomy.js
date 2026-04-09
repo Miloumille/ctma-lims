@@ -38,6 +38,35 @@ export function createMosquitoTaxonomyDomain(deps) {
     );
   }
 
+  function findIdentificationMethodByName(name) {
+    return getOne(
+      "SELECT * FROM mosquito_identification_methods WHERE LOWER(name) = LOWER(?)",
+      name
+    );
+  }
+
+  function getIdentificationMethodById(methodId) {
+    return getOne(
+      `SELECT id, name, created_at, updated_at
+       FROM mosquito_identification_methods
+       WHERE id = ?`,
+      methodId
+    );
+  }
+
+  function listIdentificationMethods() {
+    return getAll(
+      `SELECT id, name, created_at, updated_at
+       FROM mosquito_identification_methods
+       ORDER BY LOWER(name) ASC, id ASC`
+    ).map((row) => ({
+      id: row.id,
+      name: row.name,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
   function listMosquitoTaxonomy() {
     const speciesRows = getAll(
       `SELECT id, name, created_at, updated_at
@@ -151,24 +180,56 @@ export function createMosquitoTaxonomyDomain(deps) {
     }).length;
   }
 
+  function countIdentificationMethodUsage(methodName) {
+    const normalized = String(methodName || "").trim().toLowerCase();
+    if (!normalized) {
+      return 0;
+    }
+    return listMosquitoSourcePayloads().filter(
+      (payload) => String(payload?.identification_method || "").trim().toLowerCase() === normalized
+    ).length;
+  }
+
   function validateMosquitoPublicData(publicData) {
     const speciesName = String(publicData?.species || "").trim();
     const subspeciesName = String(publicData?.subspecies || "").trim();
+    const identificationMethodName = String(publicData?.identification_method || "").trim();
+    const maleCount = Number(publicData?.male_count);
+    const femaleCount = Number(publicData?.female_count);
 
     if (!speciesName) {
       throw new ApiError(400, "publicData.species is required for mosquito sources");
+    }
+    if (!identificationMethodName) {
+      throw new ApiError(400, "publicData.identification_method is required for mosquito sources");
+    }
+    if (!Number.isFinite(maleCount) || maleCount < 0 || !Number.isInteger(maleCount)) {
+      throw new ApiError(400, "publicData.male_count must be a non-negative integer for mosquito sources");
+    }
+    if (!Number.isFinite(femaleCount) || femaleCount < 0 || !Number.isInteger(femaleCount)) {
+      throw new ApiError(400, "publicData.female_count must be a non-negative integer for mosquito sources");
     }
 
     const species = findMosquitoSpeciesByName(speciesName);
     if (!species) {
       throw new ApiError(400, `Unknown mosquito species: ${speciesName}`);
     }
+    const identificationMethod = findIdentificationMethodByName(identificationMethodName);
+    if (!identificationMethod) {
+      throw new ApiError(400, `Unknown mosquito identification method: ${identificationMethodName}`);
+    }
+
+    const totalIndividuals = maleCount + femaleCount;
 
     if (!subspeciesName) {
       return {
         ...publicData,
         species: species.name,
         subspecies: "",
+        male_count: maleCount,
+        female_count: femaleCount,
+        total_ind: totalIndividuals,
+        identification_method: identificationMethod.name,
       };
     }
 
@@ -181,13 +242,128 @@ export function createMosquitoTaxonomyDomain(deps) {
       ...publicData,
       species: species.name,
       subspecies: subspecies.name,
+      male_count: maleCount,
+      female_count: femaleCount,
+      total_ind: totalIndividuals,
+      identification_method: identificationMethod.name,
     };
   }
 
   function registerRoutes() {
     addRoute("GET", "/api/mosquito-taxonomy", { auth: true }, async () => {
-      return { species: listMosquitoTaxonomy() };
+      return {
+        species: listMosquitoTaxonomy(),
+        identificationMethods: listIdentificationMethods(),
+      };
     });
+
+    addRoute(
+      "POST",
+      "/api/mosquito-identification-methods",
+      { auth: true, roles: SOURCE_MANAGER_ROLES },
+      async (ctx) => {
+        assertBodyField(ctx.body, "name");
+        const name = normalizeMosquitoTaxonomyName(ctx.body.name, "identification method");
+        const existing = findIdentificationMethodByName(name);
+        if (existing) {
+          throw new ApiError(409, `Identification method "${existing.name}" already exists`);
+        }
+
+        const result = exec(
+          `INSERT INTO mosquito_identification_methods (name, created_by, updated_by, updated_at)
+           VALUES (?, ?, ?, ?)`,
+          name,
+          ctx.user.id,
+          ctx.user.id,
+          nowIso()
+        );
+        const methodId = Number(result.lastInsertRowid);
+        logAudit(ctx.user.id, "CREATE_MOSQUITO_IDENTIFICATION_METHOD", "MOSQUITO_IDENTIFICATION_METHOD", methodId, { name });
+        return {
+          method: getIdentificationMethodById(methodId),
+          identificationMethods: listIdentificationMethods(),
+        };
+      }
+    );
+
+    addRoute(
+      "PATCH",
+      "/api/mosquito-identification-methods/:id",
+      { auth: true, roles: SOURCE_MANAGER_ROLES },
+      async (ctx) => {
+        const methodId = parseId(ctx.params.id, "methodId");
+        const existing = getIdentificationMethodById(methodId);
+        if (!existing) {
+          throw new ApiError(404, "Identification method not found");
+        }
+
+        assertBodyField(ctx.body, "name");
+        const name = normalizeMosquitoTaxonomyName(ctx.body.name, "identification method");
+        const duplicate = findIdentificationMethodByName(name);
+        if (duplicate && Number(duplicate.id) !== methodId) {
+          throw new ApiError(409, `Identification method "${duplicate.name}" already exists`);
+        }
+
+        exec(
+          `UPDATE mosquito_identification_methods
+           SET name = ?, updated_by = ?, updated_at = ?
+           WHERE id = ?`,
+          name,
+          ctx.user.id,
+          nowIso(),
+          methodId
+        );
+
+        rewriteMosquitoSourcePayloads((payload) => {
+          if (
+            String(payload?.identification_method || "").trim().toLowerCase() !==
+            String(existing.name).trim().toLowerCase()
+          ) {
+            return payload;
+          }
+          return {
+            ...payload,
+            identification_method: name,
+          };
+        });
+
+        logAudit(ctx.user.id, "UPDATE_MOSQUITO_IDENTIFICATION_METHOD", "MOSQUITO_IDENTIFICATION_METHOD", methodId, {
+          previousName: existing.name,
+          name,
+        });
+        return {
+          method: getIdentificationMethodById(methodId),
+          identificationMethods: listIdentificationMethods(),
+        };
+      }
+    );
+
+    addRoute(
+      "DELETE",
+      "/api/mosquito-identification-methods/:id",
+      { auth: true, roles: SOURCE_MANAGER_ROLES },
+      async (ctx) => {
+        const methodId = parseId(ctx.params.id, "methodId");
+        const existing = getIdentificationMethodById(methodId);
+        if (!existing) {
+          throw new ApiError(404, "Identification method not found");
+        }
+
+        const usageCount = countIdentificationMethodUsage(existing.name);
+        if (usageCount > 0) {
+          throw new ApiError(400, `Identification method "${existing.name}" is used by ${usageCount} mosquito source(s)`);
+        }
+
+        exec("DELETE FROM mosquito_identification_methods WHERE id = ?", methodId);
+        logAudit(ctx.user.id, "DELETE_MOSQUITO_IDENTIFICATION_METHOD", "MOSQUITO_IDENTIFICATION_METHOD", methodId, {
+          name: existing.name,
+        });
+        return {
+          message: "Identification method deleted",
+          identificationMethods: listIdentificationMethods(),
+        };
+      }
+    );
 
     addRoute(
       "POST",

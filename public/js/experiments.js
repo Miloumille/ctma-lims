@@ -43,6 +43,7 @@ const els = {
   experimentModalTitle: document.getElementById("experiment-modal-title"),
   experimentModalClose: document.getElementById("experiment-modal-close"),
   experimentModalCancel: document.getElementById("experiment-modal-cancel"),
+  experimentDeleteBtn: document.getElementById("experiment-delete-btn"),
   experimentForm: document.getElementById("experiment-form"),
   experimentSubmitBtn: document.getElementById("experiment-submit-btn"),
   experimentTeamSelect: document.getElementById("experiment-team-id"),
@@ -501,6 +502,7 @@ function setExperimentModalReadOnly(readOnly) {
   }
 
   els.experimentSubmitBtn.classList.toggle("hidden", state.experimentModalReadOnly);
+  els.experimentDeleteBtn.classList.toggle("hidden", state.experimentModalReadOnly || !state.editingExperimentId);
   els.experimentModalCancel.textContent = state.experimentModalReadOnly ? "Close" : "Cancel";
 }
 
@@ -526,9 +528,11 @@ async function openExperimentModal(experiment = null) {
   if (!experiment) {
     els.experimentModalTitle.textContent = "Create Experiment";
     els.experimentSubmitBtn.textContent = "Create Experiment";
+    els.experimentDeleteBtn.classList.add("hidden");
   } else {
     els.experimentModalTitle.textContent = readOnly ? `Experiment #${experiment.id}` : `Edit Experiment #${experiment.id}`;
     els.experimentSubmitBtn.textContent = "Save Changes";
+    els.experimentDeleteBtn.classList.toggle("hidden", readOnly);
   }
 
   els.experimentForm.reset();
@@ -560,6 +564,7 @@ function closeExperimentModal() {
   els.experimentForm.reset();
   renderResultsSection();
   setExperimentModalReadOnly(false);
+  els.experimentDeleteBtn.classList.add("hidden");
 }
 
 function renderTemplateMetricDraft() {
@@ -669,6 +674,22 @@ function wireEvents() {
   });
   els.experimentModalClose.addEventListener("click", closeExperimentModal);
   els.experimentModalCancel.addEventListener("click", closeExperimentModal);
+  els.experimentDeleteBtn.addEventListener("click", async () => {
+    if (!state.editingExperimentId) {
+      return;
+    }
+    if (!window.confirm("Delete this experiment? Linked assignments and results will also be deleted.")) {
+      return;
+    }
+    try {
+      await api(`/api/experiments/${state.editingExperimentId}`, { method: "DELETE" });
+      showStatus("Experiment deleted");
+      closeExperimentModal();
+      await refreshData();
+    } catch (error) {
+      showStatus(error.message, true);
+    }
+  });
   els.experimentModal.addEventListener("click", (event) => {
     if (event.target === els.experimentModal) {
       closeExperimentModal();

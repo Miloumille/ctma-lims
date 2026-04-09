@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'TECHNICIAN' CHECK (role IN ('ADMIN', 'MANAGER', 'SCIENTIST', 'TECHNICIAN')),
   status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'ACTIVE', 'REJECTED')),
+  force_password_change INTEGER NOT NULL DEFAULT 0 CHECK (force_password_change IN (0, 1)),
   approved_by INTEGER REFERENCES users(id),
   approved_at TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -122,6 +123,15 @@ CREATE TABLE IF NOT EXISTS mosquito_subspecies (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(species_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS mosquito_identification_methods (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  created_by INTEGER REFERENCES users(id),
+  updated_by INTEGER REFERENCES users(id),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS waypoints (
@@ -246,6 +256,7 @@ CREATE INDEX IF NOT EXISTS idx_source_acl_subject ON source_acl(subject_type, su
 CREATE INDEX IF NOT EXISTS idx_source_acl_exclusions_source_user ON source_acl_exclusions(source_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_source_role_acl_source_role ON source_role_acl(source_id, role);
 CREATE INDEX IF NOT EXISTS idx_mosquito_subspecies_species ON mosquito_subspecies(species_id);
+CREATE INDEX IF NOT EXISTS idx_mosquito_ident_methods_name ON mosquito_identification_methods(name);
 CREATE INDEX IF NOT EXISTS idx_source_public_data_source ON source_public_data(source_id);
 CREATE INDEX IF NOT EXISTS idx_waypoints_source_type ON waypoints(source_type_code);
 CREATE INDEX IF NOT EXISTS idx_waypoints_team ON waypoints(team_id);

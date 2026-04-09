@@ -27,6 +27,7 @@ const els = {
   modalTitle: document.getElementById("sample-modal-title"),
   modalClose: document.getElementById("sample-modal-close"),
   modalCancel: document.getElementById("sample-modal-cancel"),
+  deleteButton: document.getElementById("sample-delete-btn"),
   submitButton: document.getElementById("sample-submit-btn"),
   form: document.getElementById("sample-form"),
   sourceSelect: document.getElementById("sample-source-id"),
@@ -206,6 +207,7 @@ function openCreateModal() {
   state.editingSampleId = null;
   els.modalTitle.textContent = `Create Sample In Mode: ${modeLabel()}`;
   els.submitButton.textContent = "Create sample";
+  els.deleteButton.classList.add("hidden");
   els.form.reset();
   refreshFormOptions(null, null, false);
 
@@ -227,6 +229,7 @@ function openEditModal(sampleId) {
   state.editingSampleId = sample.id;
   els.modalTitle.textContent = `Edit Sample #${sample.id}`;
   els.submitButton.textContent = "Save changes";
+  els.deleteButton.classList.remove("hidden");
   els.form.reset();
 
   refreshFormOptions(sample.sourceId, sample.teamId, true);
@@ -244,6 +247,7 @@ function closeModal() {
   state.editingSampleId = null;
   els.modalTitle.textContent = `Create Sample In Mode: ${modeLabel()}`;
   els.submitButton.textContent = "Create sample";
+  els.deleteButton.classList.add("hidden");
 }
 
 async function refreshData() {
@@ -313,6 +317,22 @@ async function init() {
   els.addButton.addEventListener("click", openCreateModal);
   els.modalClose.addEventListener("click", closeModal);
   els.modalCancel.addEventListener("click", closeModal);
+  els.deleteButton.addEventListener("click", async () => {
+    if (!state.editingSampleId) {
+      return;
+    }
+    if (!window.confirm("Delete this sample? Linked experiment assignments and results will also be deleted.")) {
+      return;
+    }
+    try {
+      await api(`/api/samples/${state.editingSampleId}`, { method: "DELETE" });
+      showStatus("Sample deleted");
+      closeModal();
+      await refreshData();
+    } catch (error) {
+      showStatus(error.message, true);
+    }
+  });
   els.modal.addEventListener("click", (event) => {
     if (event.target === els.modal) {
       closeModal();

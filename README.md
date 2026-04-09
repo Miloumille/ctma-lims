@@ -16,7 +16,7 @@ A SQL-backed, multi-team LIMS server for source tracking, sample workflows, expe
 - Confidential source handling: lab workers can use samples without direct patient details.
 - Role-based access with 4 roles: `ADMIN`, `MANAGER`, `SCIENTIST`, `TECHNICIAN`.
 - Account registration + admin approval flow before first login.
-- Seeded bootstrap admin account: `admin` / `admin`.
+- Bootstrap admin can be created from environment on first start; production should use a strong generated password, not `admin/admin`.
 - SQL storage via SQLite (`sql/schema.sql`).
 - Multi-page web app UI with topbar/menu, mode-based sample views, popup forms, and dedicated pages.
 
@@ -40,7 +40,7 @@ Reference guidance used for this choice:
 
 - Node.js 22+ (tested with Node 25 runtime)
 - Built-in `node:sqlite` for SQL persistence
-- Zero external npm dependencies
+- `nodemailer` for SMTP mail delivery
 
 ## Run
 
@@ -49,6 +49,77 @@ npm start
 ```
 
 Server starts on `http://localhost:3000`.
+
+## Docker
+
+The current Docker setup keeps the safest architecture for this codebase:
+
+- one application container
+- one persistent Docker volume for the live SQLite database
+- one persistent Docker volume for exported backups
+
+Why not a separate DB container?
+
+- SQLite is an embedded database, not a standalone database server
+- forcing it into a second container would add complexity without improving reliability
+- the correct isolation point here is persistent volumes, not a fake DB service
+
+### Start with Docker
+
+```bash
+docker compose up -d --build
+```
+
+App URL:
+
+- `http://localhost:3000`
+
+### Stop
+
+```bash
+docker compose down
+```
+
+### Persistent storage
+
+Docker volumes created by Compose:
+
+- `ctma_lims_data` -> live SQLite database at `/app/data/lims.db`
+- `ctma_lims_backups` -> backup files at `/app/backups`
+
+This means:
+
+- rebuilding the image does not delete the database
+- backups created in the admin UI stay persisted outside the container filesystem
+
+### Environment in Docker
+
+Compose injects:
+
+- `DB_PATH=/app/data/lims.db`
+- `BACKUP_DIR=/app/backups`
+- `PORT=3000`
+
+Your SMTP settings still come from `.env`.
+
+## Production Deployment
+
+This repo now includes a deployment path aligned with the current `gbl-server` setup:
+
+- bare Git repo + `post-receive` deploy hook on the server
+- private Node service on `127.0.0.1:4101`
+- host `nginx` reverse proxy for `https://lims.gbl-blife.com`
+- persistent SQLite data under `/home/ctma/apps/ctma-lims/shared/`
+
+Main deployment files:
+
+- [`DEPLOYMENT.md`](/Users/emilevancauwenberghe/Documents/ongoing/CTMA_LIMS/DEPLOYMENT.md)
+- [`scripts/bootstrap-remote.sh`](/Users/emilevancauwenberghe/Documents/ongoing/CTMA_LIMS/scripts/bootstrap-remote.sh)
+- [`deploy/post-receive`](/Users/emilevancauwenberghe/Documents/ongoing/CTMA_LIMS/deploy/post-receive)
+- [`deploy/runtime/ctma-lims.env.example`](/Users/emilevancauwenberghe/Documents/ongoing/CTMA_LIMS/deploy/runtime/ctma-lims.env.example)
+- [`deploy/nginx/lims.gbl-blife.com.conf`](/Users/emilevancauwenberghe/Documents/ongoing/CTMA_LIMS/deploy/nginx/lims.gbl-blife.com.conf)
+
+Docker remains available as an optional path via [`docker-compose.prod.yml`](/Users/emilevancauwenberghe/Documents/ongoing/CTMA_LIMS/docker-compose.prod.yml), but it is not used on `gbl-server`.
 
 ## Web App Pages
 
@@ -264,6 +335,8 @@ curl -sS -X PATCH "$BASE_URL/api/sources/1" \
     }
   }'
 ```
+
+For `MICRO` sources, the old free-text `matrix` field is no longer part of the API. Use `publicData.matrix_source_id` instead. Source read endpoints now keep the raw linked ID in `publicData.matrix_source_id` and also expose a resolved summary in `linkedSources.matrix_source_id`.
 
 6. Create template and experiment
 

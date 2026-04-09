@@ -1,0 +1,11 @@
+.git
+.gitignore
+.codex
+node_modules
+npm-debug.log*
+.dockerignore
+.env
+.env.*
+data
+README.md
+.DS_Store

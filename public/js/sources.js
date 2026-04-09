@@ -1,9 +1,10 @@
 import { api } from "./api.js";
 import { createSourceAccessController } from "./sources-access.js";
+import { createMosquitoIdentificationMethodsController } from "./sources-identification-methods.js";
 import { createSourcesTaxonomyController } from "./sources-taxonomy.js";
 import { normalizeModeCode } from "./modes.js";
 import { canCreateSources, canManageMosquitoTaxonomy, canManageSourceAccess } from "./permissions.js";
-import { requireAuth, setActiveMode, showStatus, wireShell } from "./shell.js";
+import { requireAuth, setActiveMode, showStatus, wireShell } from "./shell.js?v=2026-04-03-matrix-removed";
 import { createDataTableController } from "./table-tools.js";
 import { exportVisibleTableToCsv } from "./table-export.js";
 import { getTeamColorStyle, renderTeamBadge } from "./team-colors.js";
@@ -15,13 +16,14 @@ const state = {
   teams: [],
   waypoints: [],
   taxonomy: [],
+  identificationMethods: [],
   user: null,
   editingSourceId: null,
   editingSourceTypeCode: null,
   pendingOpenSourceId: null,
   sourceExperiments: [],
   currentSourceCreatorId: null,
-  explicitUserGrantIds: new Set(),
+  excludedUserIds: new Set(),
   teamMembersByTeam: new Map(),
   loadingTeamMembers: new Set(),
   canEdit: false,
@@ -31,6 +33,7 @@ const state = {
   activeTaxonomySpeciesId: null,
   editingTaxonomySpeciesId: null,
   editingTaxonomySubspeciesId: null,
+  editingIdentificationMethodId: null,
   tableTools: null,
 };
 
@@ -44,6 +47,7 @@ const els = {
   modalTitle: document.getElementById("source-modal-title"),
   modalClose: document.getElementById("source-modal-close"),
   modalCancel: document.getElementById("source-modal-cancel"),
+  deleteButton: document.getElementById("source-delete-btn"),
   submitButton: document.getElementById("source-submit-btn"),
   form: document.getElementById("source-form"),
   sourceTypeSelect: document.getElementById("source-type-select"),
@@ -64,6 +68,12 @@ const els = {
   taxonomySubspeciesInput: document.getElementById("taxonomy-subspecies-input"),
   taxonomySubspeciesSubmit: document.getElementById("taxonomy-subspecies-submit"),
   taxonomySubspeciesList: document.getElementById("taxonomy-subspecies-list"),
+  identificationMethodModal: document.getElementById("identification-method-modal"),
+  identificationMethodModalClose: document.getElementById("identification-method-modal-close"),
+  identificationMethodModalCancel: document.getElementById("identification-method-modal-cancel"),
+  identificationMethodInput: document.getElementById("identification-method-input"),
+  identificationMethodSubmit: document.getElementById("identification-method-submit"),
+  identificationMethodList: document.getElementById("identification-method-list"),
   sourceExperimentsSection: document.getElementById("source-experiments-section"),
   sourceExperimentsList: document.getElementById("source-experiments-list"),
 };
@@ -88,6 +98,17 @@ const accessController = createSourceAccessController({
   escapeHtml,
   renderTeamBadge,
   updateSourceModalSections: (...args) => updateSourceModalSections(...args),
+});
+
+const identificationMethodsController = createMosquitoIdentificationMethodsController({
+  state,
+  els,
+  api,
+  showStatus,
+  escapeHtml,
+  canManageMethods: () => state.canManageTaxonomy,
+  captureStructuredFieldValues: (...args) => captureStructuredFieldValues(...args),
+  rerenderStructuredFieldsPreservingValues: (...args) => rerenderStructuredFieldsPreservingValues(...args),
 });
 
 function escapeHtml(value) {
@@ -130,16 +151,40 @@ function stripLegacyTrapField(fields) {
   );
 }
 
+function stripLegacyMicroMatrixField(fields, typeCode) {
+  const normalizedType = String(typeCode || "").toUpperCase();
+  if (normalizedType !== "MICRO") {
+    return Array.isArray(fields) ? fields : [];
+  }
+
+  return (Array.isArray(fields) ? fields : []).filter((field) => String(field?.key || "") !== "matrix");
+}
+
 function structureForType(code) {
   const structure = getTypeByCode(code)?.structure || { publicFields: [], sensitiveFields: [] };
+  const publicFields = stripLegacyMicroMatrixField(stripLegacyTrapField(structure.publicFields), code);
+  const sensitiveFields = stripLegacyTrapField(structure.sensitiveFields);
   return {
-    publicFields: stripLegacyTrapField(structure.publicFields),
-    sensitiveFields: stripLegacyTrapField(structure.sensitiveFields),
+    publicFields,
+    sensitiveFields,
   };
 }
 
 function isMosqType(code) {
   return String(code || "").toUpperCase() === "MOSQ";
+}
+
+function renderMosquitoIdentificationMethodControl(scope, field) {
+  return identificationMethodsController.renderControl(scope, field);
+}
+
+function formatLinkedSourceValue(sourceId) {
+  const linkedSource = state.sources.find((source) => source.id === Number(sourceId));
+  if (!linkedSource) {
+    return `#${sourceId}`;
+  }
+
+  return `${linkedSource.confidentialId || `#${linkedSource.id}`} • ${linkedSource.title || "Untitled"} • ${linkedSource.sourceTypeCode}`;
 }
 
 function formatValue(value, field) {
@@ -148,11 +193,7 @@ function formatValue(value, field) {
   }
 
   if (field?.type === "source") {
-    const linkedSource = state.sources.find((source) => source.id === Number(value));
-    if (!linkedSource) {
-      return `#${value}`;
-    }
-    return `${linkedSource.confidentialId || `#${linkedSource.id}`} • ${linkedSource.title || "Untitled"} • ${linkedSource.sourceTypeCode}`;
+    return formatLinkedSourceValue(value);
   }
 
   if (field?.type === "date") {
@@ -206,12 +247,15 @@ function clearQueryParam(paramName) {
 
 function renderSourceTableHead() {
   const structure = structureForType(state.mode);
+  const tableFields = structure.publicFields.filter((field) => !field.hiddenInTable);
   const waypointHeader = isMosqType(state.mode) ? "<th class=\"col-waypoint\">Waypoint</th>" : "";
-  const dynamicHeaders = structure.publicFields
+  const dynamicHeaders = tableFields
     .map((field) => {
       const label =
         isMosqType(state.mode) && field.key === "species" && state.canManageTaxonomy
           ? `<span class="table-head-inline">${escapeHtml(field.label)}<button class="icon-inline-btn" type="button" data-open-taxonomy aria-label="Manage mosquito taxonomy">🔧</button></span>`
+          : isMosqType(state.mode) && field.key === "identification_method" && state.canManageTaxonomy
+            ? `<span class="table-head-inline">${escapeHtml(field.label)}<button class="icon-inline-btn" type="button" data-open-identification-methods aria-label="Manage identification methods">🔧</button></span>`
           : escapeHtml(field.label);
       return `<th class="col-field col-field-${field.key}">${label}</th>`;
     })
@@ -224,6 +268,7 @@ function renderSourceTableHead() {
       <th>Title</th>
       ${waypointHeader}
       ${dynamicHeaders}
+      <th>Team</th>
       <th>Created By</th>
       <th>Created At</th>
       ${state.canEdit ? "<th data-nosort=\"1\">Actions</th>" : ""}
@@ -238,6 +283,27 @@ function renderSourceTableHead() {
       openTaxonomyModal();
     });
   }
+
+  const methodsTrigger = els.tableHead.querySelector("[data-open-identification-methods]");
+  if (methodsTrigger) {
+    methodsTrigger.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      identificationMethodsController.openModal(false);
+    });
+  }
+}
+
+function renderSourceTeamBadges(source) {
+  const teamIds = Array.isArray(source.teamIds) ? source.teamIds : [];
+  const teamNames = Array.isArray(source.teamNames) ? source.teamNames : [];
+  if (!teamIds.length && !teamNames.length) {
+    return "-";
+  }
+
+  return teamNames
+    .map((teamName, index) => renderTeamBadge(teamIds[index], teamName || "Team"))
+    .join(" ");
 }
 
 function wireRowActions() {
@@ -257,11 +323,12 @@ function wireRowActions() {
 function renderSources() {
   const rows = filteredSources();
   const structure = structureForType(state.mode);
+  const tableFields = structure.publicFields.filter((field) => !field.hiddenInTable);
 
   renderSourceTableHead();
 
   if (!rows.length) {
-    const colspan = 5 + structure.publicFields.length + (isMosqType(state.mode) ? 1 : 0) + (state.canEdit ? 1 : 0);
+    const colspan = 6 + tableFields.length + (isMosqType(state.mode) ? 1 : 0) + (state.canEdit ? 1 : 0);
     els.tableBody.innerHTML = `<tr><td colspan="${colspan}" class="empty">No sources in this mode.</td></tr>`;
     state.tableTools?.refresh();
     return;
@@ -269,7 +336,7 @@ function renderSources() {
 
   els.tableBody.innerHTML = rows
     .map((source) => {
-      const publicDataCells = structure.publicFields
+      const publicDataCells = tableFields
         .map(
           (field) =>
             `<td class="col-field col-field-${field.key}">${escapeHtml(formatValue(source.publicData?.[field.key], field))}</td>`
@@ -285,6 +352,7 @@ function renderSources() {
           }</td>`
         : "";
       const normalizedTitle = formatValue(source.title || "-", { type: "text" });
+      const sourceTeams = renderSourceTeamBadges(source);
 
       return `
       <tr>
@@ -297,6 +365,7 @@ function renderSources() {
         <td><button class="entity-link" type="button" data-open-source="${source.id}">${escapeHtml(normalizedTitle)}</button></td>
         ${waypointCell}
         ${publicDataCells}
+        <td>${sourceTeams}</td>
         <td>${escapeHtml(source.createdBy)}</td>
         <td>${new Date(source.createdAt).toLocaleString()}</td>
         ${
@@ -333,6 +402,10 @@ function fieldInputHtml(field, scope, typeCode) {
     return renderMosquitoSubspeciesControl(scope, field);
   }
 
+  if (isMosqType(typeCode) && scope === "public" && field.key === "identification_method") {
+    return renderMosquitoIdentificationMethodControl(scope, field);
+  }
+
   if (field.type === "select") {
     return `
       <label>
@@ -357,10 +430,8 @@ function fieldInputHtml(field, scope, typeCode) {
   if (field.type === "source") {
     const options = state.sources
       .filter((source) => source.id !== state.editingSourceId)
-      .map((source) => {
-        const label = `${source.confidentialId || `#${source.id}`} • ${source.title || "Untitled"} • ${source.sourceTypeCode}`;
-        return `<option value="${source.id}">${escapeHtml(label)}</option>`;
-      })
+      .sort((left, right) => formatLinkedSourceValue(left.id).localeCompare(formatLinkedSourceValue(right.id)))
+      .map((source) => `<option value="${source.id}">${escapeHtml(formatLinkedSourceValue(source.id))}</option>`)
       .join("");
 
     return `
@@ -370,6 +441,15 @@ function fieldInputHtml(field, scope, typeCode) {
           <option value="">Select source...</option>
           ${options}
         </select>
+      </label>
+    `;
+  }
+
+  if (field.readonly || field.calculated) {
+    return `
+      <label>
+        ${escapeHtml(field.label)}${field.required ? " *" : ""}
+        <input id="${id}" type="number" readonly tabindex="-1" />
       </label>
     `;
   }
@@ -391,7 +471,9 @@ function renderStructuredFormFields(typeCode) {
     : `<p class="muted">No specific public fields for this mode.</p>`;
 
   wireTaxonomyFieldActions(typeCode);
+  identificationMethodsController.wireFieldActions(typeCode);
   syncMosquitoTaxonomyInputs();
+  wireMosquitoCountSync(typeCode);
 }
 
 function syncMosquitoTaxonomyInputs(preferredSubspecies = null) {
@@ -400,6 +482,39 @@ function syncMosquitoTaxonomyInputs(preferredSubspecies = null) {
 
 function wireTaxonomyFieldActions(typeCode) {
   taxonomyController.wireFieldActions(typeCode);
+}
+
+function updateMosquitoTotalIndividuals() {
+  if (!isMosqType(els.sourceTypeSelect.value || state.mode)) {
+    return;
+  }
+
+  const maleInput = document.getElementById("public-male_count");
+  const femaleInput = document.getElementById("public-female_count");
+  const totalInput = document.getElementById("public-total_ind");
+  if (!maleInput || !femaleInput || !totalInput) {
+    return;
+  }
+
+  const male = Number(maleInput.value || 0);
+  const female = Number(femaleInput.value || 0);
+  const total = (Number.isFinite(male) ? male : 0) + (Number.isFinite(female) ? female : 0);
+  totalInput.value = String(total);
+}
+
+function wireMosquitoCountSync(typeCode) {
+  if (!isMosqType(typeCode)) {
+    return;
+  }
+
+  const maleInput = document.getElementById("public-male_count");
+  const femaleInput = document.getElementById("public-female_count");
+  for (const input of [maleInput, femaleInput]) {
+    if (input) {
+      input.addEventListener("input", () => updateMosquitoTotalIndividuals());
+    }
+  }
+  updateMosquitoTotalIndividuals();
 }
 
 async function refreshTaxonomy() {
@@ -554,11 +669,11 @@ function collectTeamGrants() {
 }
 
 function syncExplicitUsersFromDom() {
-  accessController.syncExplicitUsersFromDom();
+  accessController.syncExcludedUsersFromDom();
 }
 
 function collectAllowedUserGrants() {
-  return accessController.collectAllowedUserGrants();
+  return accessController.collectDeniedUserIds();
 }
 
 function applyMemberBulkAction(action) {
@@ -577,6 +692,7 @@ function fillStructuredFields(typeCode, publicData) {
 
   if (isMosqType(typeCode)) {
     syncMosquitoTaxonomyInputs(publicData?.subspecies ?? "");
+    updateMosquitoTotalIndividuals();
   }
 }
 
@@ -590,9 +706,10 @@ function openCreateModal() {
   state.editingSourceTypeCode = null;
   state.sourceExperiments = [];
   state.currentSourceCreatorId = state.user?.id || null;
-  state.explicitUserGrantIds = new Set();
+  state.excludedUserIds = new Set();
   els.modalTitle.textContent = `Create Source In Mode: ${currentModeLabel()}`;
   els.submitButton.textContent = "Create source";
+  els.deleteButton.classList.add("hidden");
   els.form.reset();
   els.sourceTypeSelect.value = state.mode;
   renderStructuredFormFields(state.mode);
@@ -618,14 +735,14 @@ async function openEditModal(sourceId) {
     state.editingSourceTypeCode = source.sourceType.code;
     state.sourceExperiments = sourceExperiments;
     state.currentSourceCreatorId = source.createdBy?.id || state.user?.id || null;
-    state.explicitUserGrantIds = new Set(
-      (grants || [])
-        .filter((grant) => grant.subjectType === "USER")
-        .map((grant) => Number(grant.subjectId))
+    state.excludedUserIds = new Set(
+      (payload.excludedUserIds || [])
+        .map((userId) => Number(userId))
         .filter((userId) => Number.isInteger(userId) && userId > 0 && userId !== source.createdBy?.id)
     );
     els.modalTitle.textContent = `Edit Source #${source.id}`;
     els.submitButton.textContent = "Save changes";
+    els.deleteButton.classList.remove("hidden");
     els.form.reset();
     els.sourceTypeSelect.value = source.sourceType.code;
     renderStructuredFormFields(source.sourceType.code);
@@ -656,9 +773,10 @@ function closeModal() {
   state.editingSourceTypeCode = null;
   state.sourceExperiments = [];
   state.currentSourceCreatorId = state.user?.id || null;
-  state.explicitUserGrantIds = new Set();
+  state.excludedUserIds = new Set();
   els.modalTitle.textContent = `Create Source In Mode: ${currentModeLabel()}`;
   els.submitButton.textContent = "Create source";
+  els.deleteButton.classList.add("hidden");
   els.sourceTypeSelect.value = state.mode;
   renderStructuredFormFields(state.mode);
   renderWaypointOptions(null);
@@ -690,6 +808,7 @@ async function refreshData() {
   state.teams = teamPayload.teams;
   state.waypoints = waypointPayload.waypoints || [];
   state.taxonomy = Array.isArray(taxonomyPayload.species) ? taxonomyPayload.species : [];
+  state.identificationMethods = Array.isArray(taxonomyPayload.identificationMethods) ? taxonomyPayload.identificationMethods : [];
   if (!findTaxonomySpeciesById(state.activeTaxonomySpeciesId)) {
     state.activeTaxonomySpeciesId = state.taxonomy[0]?.id || null;
   }
@@ -769,11 +888,52 @@ async function init() {
   els.addButton.addEventListener("click", openCreateModal);
   els.modalClose.addEventListener("click", closeModal);
   els.modalCancel.addEventListener("click", closeModal);
+  els.deleteButton.addEventListener("click", async () => {
+    if (!state.editingSourceId) {
+      return;
+    }
+    if (!window.confirm("Delete this source? Samples linked to it will also be deleted.")) {
+      return;
+    }
+    try {
+      await api(`/api/sources/${state.editingSourceId}`, { method: "DELETE" });
+      showStatus("Source deleted");
+      closeModal();
+      await refreshData();
+    } catch (error) {
+      showStatus(error.message, true);
+    }
+  });
   els.taxonomyModalClose?.addEventListener("click", closeTaxonomyModal);
   els.taxonomyModalCancel?.addEventListener("click", closeTaxonomyModal);
   els.taxonomyModal?.addEventListener("click", (event) => {
     if (event.target === els.taxonomyModal) {
       closeTaxonomyModal();
+    }
+  });
+  els.identificationMethodModalClose?.addEventListener("click", () => identificationMethodsController.closeModal());
+  els.identificationMethodModalCancel?.addEventListener("click", () => identificationMethodsController.closeModal());
+  els.identificationMethodModal?.addEventListener("click", (event) => {
+    if (event.target === els.identificationMethodModal) {
+      identificationMethodsController.closeModal();
+    }
+  });
+  els.identificationMethodSubmit?.addEventListener("click", async () => {
+    try {
+      await identificationMethodsController.saveMethod();
+    } catch (error) {
+      showStatus(error.message, true);
+    }
+  });
+  els.identificationMethodInput?.addEventListener("keydown", async (event) => {
+    if (event.key !== "Enter") {
+      return;
+    }
+    event.preventDefault();
+    try {
+      await identificationMethodsController.saveMethod();
+    } catch (error) {
+      showStatus(error.message, true);
     }
   });
   els.taxonomySpeciesSubmit?.addEventListener("click", async () => {
@@ -839,7 +999,8 @@ async function init() {
 
       if (state.canManageGrants) {
         payload.teamGrants = collectTeamGrants();
-        payload.userGrants = collectAllowedUserGrants();
+        payload.userGrants = [];
+        payload.deniedUserIds = collectAllowedUserGrants();
       }
 
       if (state.editingSourceId) {

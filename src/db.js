@@ -9,8 +9,27 @@ const __dirname = path.dirname(__filename);
 
 export const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), "data", "lims.db");
 const SCHEMA_PATH = path.join(__dirname, "..", "sql", "schema.sql");
+const NODE_ENV = String(process.env.NODE_ENV || "").trim().toLowerCase();
+const IS_PRODUCTION = NODE_ENV === "production";
+const BOOTSTRAP_ADMIN_ENABLED = parseBooleanEnv(process.env.BOOTSTRAP_ADMIN_ENABLED, !IS_PRODUCTION);
+const BOOTSTRAP_ADMIN_USERNAME = String(process.env.BOOTSTRAP_ADMIN_USERNAME || "admin").trim() || "admin";
+const BOOTSTRAP_ADMIN_PASSWORD = String(
+  process.env.BOOTSTRAP_ADMIN_PASSWORD || (IS_PRODUCTION ? "" : "admin")
+).trim();
+const BOOTSTRAP_ADMIN_FULL_NAME =
+  String(process.env.BOOTSTRAP_ADMIN_FULL_NAME || "System Administrator").trim() || "System Administrator";
+const BOOTSTRAP_ADMIN_EMAIL = String(process.env.BOOTSTRAP_ADMIN_EMAIL || "admin@local.lims").trim() || null;
+const SEED_DEMO_DATA = parseBooleanEnv(process.env.SEED_DEMO_DATA, false);
 
 export let db = initDatabase();
+
+function parseBooleanEnv(value, fallback = false) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return fallback;
+  }
+
+  return ["1", "true", "yes", "on"].includes(String(value).trim().toLowerCase());
+}
 
 function initDatabase(databasePath = DB_PATH) {
   mkdirSync(path.dirname(databasePath), { recursive: true });
@@ -243,12 +262,28 @@ function runMigrations(database) {
       );
     `);
     database.exec("CREATE INDEX IF NOT EXISTS idx_mosquito_subspecies_species ON mosquito_subspecies(species_id);");
+    database.exec(`
+      CREATE TABLE IF NOT EXISTS mosquito_identification_methods (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        created_by INTEGER REFERENCES users(id),
+        updated_by INTEGER REFERENCES users(id),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    database.exec("CREATE INDEX IF NOT EXISTS idx_mosquito_ident_methods_name ON mosquito_identification_methods(name);");
     if (!tableHasColumn(database, "sources", "waypoint_id")) {
       database.exec("ALTER TABLE sources ADD COLUMN waypoint_id INTEGER REFERENCES waypoints(id) ON DELETE SET NULL;");
     }
     database.exec("CREATE INDEX IF NOT EXISTS idx_sources_waypoint ON sources(waypoint_id);");
     if (!tableHasColumn(database, "teams", "color_key")) {
       database.exec("ALTER TABLE teams ADD COLUMN color_key INTEGER CHECK (color_key BETWEEN 1 AND 10);");
+    }
+    if (!tableHasColumn(database, "users", "force_password_change")) {
+      database.exec(
+        "ALTER TABLE users ADD COLUMN force_password_change INTEGER NOT NULL DEFAULT 0 CHECK (force_password_change IN (0, 1));"
+      );
     }
     database.exec(
       `DELETE FROM results
@@ -300,7 +335,9 @@ function runMigrations(database) {
     }
 
     seedMosquitoTaxonomy(database);
+    seedMosquitoIdentificationMethods(database);
     migrateLegacyMosquitoSpecies(database);
+    migrateLegacyMosquitoCountsAndMethods(database);
     migrateLegacySourceUserAccess(database);
 
     database.exec("COMMIT");
@@ -386,7 +423,7 @@ function seedDefaultSourceTypes(database) {
 }
 
 function seedMosquitoTaxonomy(database) {
-  const admin = database.prepare("SELECT id FROM users WHERE username = 'admin'").get();
+  const admin = database.prepare("SELECT id FROM users WHERE username = ?").get(BOOTSTRAP_ADMIN_USERNAME);
   const actorUserId = admin?.id || null;
   const speciesStmt = database.prepare(
     `INSERT INTO mosquito_species (name, created_by, updated_by, updated_at)
@@ -419,6 +456,23 @@ function seedMosquitoTaxonomy(database) {
     for (const subspecies of entry.subspecies) {
       subspeciesStmt.run(species.id, subspecies, actorUserId, actorUserId);
     }
+  }
+}
+
+function seedMosquitoIdentificationMethods(database) {
+  const admin = database.prepare("SELECT id FROM users WHERE username = 'admin'").get();
+  const actorUserId = admin?.id || null;
+  const stmt = database.prepare(
+    `INSERT INTO mosquito_identification_methods (name, created_by, updated_by, updated_at)
+     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+     ON CONFLICT(name) DO UPDATE SET
+       updated_by = excluded.updated_by,
+       updated_at = CURRENT_TIMESTAMP`
+  );
+
+  const defaults = ["Morphology", "PCR", "MALDI-TOF", "Sequencing"];
+  for (const name of defaults) {
+    stmt.run(name, actorUserId, actorUserId);
   }
 }
 
@@ -462,22 +516,104 @@ function migrateLegacyMosquitoSpecies(database) {
   }
 }
 
+function migrateLegacyMosquitoCountsAndMethods(database) {
+  const rows = database
+    .prepare(
+      `SELECT spd.source_id, spd.payload
+       FROM source_public_data spd
+       JOIN sources s ON s.id = spd.source_id
+       JOIN source_types st ON st.id = s.source_type_id
+       WHERE st.code = 'MOSQ'`
+    )
+    .all();
+  const updateStmt = database.prepare(
+    "UPDATE source_public_data SET payload = ?, updated_at = CURRENT_TIMESTAMP WHERE source_id = ?"
+  );
+
+  for (const row of rows) {
+    let parsed;
+    try {
+      parsed = JSON.parse(row.payload);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      continue;
+    }
+
+    let changed = false;
+    if (!Number.isInteger(Number(parsed.male_count)) || Number(parsed.male_count) < 0) {
+      parsed.male_count = 0;
+      changed = true;
+    } else {
+      parsed.male_count = Number(parsed.male_count);
+    }
+
+    if (!Number.isInteger(Number(parsed.female_count)) || Number(parsed.female_count) < 0) {
+      parsed.female_count = 0;
+      changed = true;
+    } else {
+      parsed.female_count = Number(parsed.female_count);
+    }
+
+    const nextTotal = Number(parsed.male_count) + Number(parsed.female_count);
+    if (Number(parsed.total_ind) !== nextTotal) {
+      parsed.total_ind = nextTotal;
+      changed = true;
+    }
+
+    if (!String(parsed.identification_method || "").trim()) {
+      parsed.identification_method = "Morphology";
+      changed = true;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(parsed, "pool_size")) {
+      delete parsed.pool_size;
+      changed = true;
+    }
+
+    if (changed) {
+      updateStmt.run(JSON.stringify(parsed), row.source_id);
+    }
+  }
+}
+
 function seedDefaultAdmin(database) {
-  const existing = database.prepare("SELECT id FROM users WHERE username = ?").get("admin");
+  if (!BOOTSTRAP_ADMIN_ENABLED) {
+    return;
+  }
+
+  const userCount = Number(database.prepare("SELECT COUNT(*) AS count FROM users").get()?.count || 0);
+  if (userCount > 0) {
+    return;
+  }
+
+  if (!BOOTSTRAP_ADMIN_PASSWORD) {
+    console.warn(
+      "Bootstrap admin is enabled but BOOTSTRAP_ADMIN_PASSWORD is empty; skipping initial admin creation."
+    );
+    return;
+  }
+
+  const existing = database.prepare("SELECT id FROM users WHERE username = ?").get(BOOTSTRAP_ADMIN_USERNAME);
   if (existing) {
     return;
   }
 
-  const passwordHash = hashPassword("admin");
+  const passwordHash = hashPassword(BOOTSTRAP_ADMIN_PASSWORD);
   database
     .prepare(
-      `INSERT INTO users (username, full_name, email, password_hash, role, status, approved_at)
-       VALUES (?, ?, ?, ?, 'ADMIN', 'ACTIVE', CURRENT_TIMESTAMP)`
+      `INSERT INTO users (username, full_name, email, password_hash, role, status, force_password_change, approved_at)
+       VALUES (?, ?, ?, ?, 'ADMIN', 'ACTIVE', 1, CURRENT_TIMESTAMP)`
     )
-    .run("admin", "System Administrator", "admin@local.lims", passwordHash);
+    .run(BOOTSTRAP_ADMIN_USERNAME, BOOTSTRAP_ADMIN_FULL_NAME, BOOTSTRAP_ADMIN_EMAIL, passwordHash);
 }
 
 function seedExampleData(database) {
+  if (!SEED_DEMO_DATA) {
+    return;
+  }
+
   const admin = database.prepare("SELECT id FROM users WHERE username = 'admin'").get();
   if (!admin) {
     return;
@@ -538,7 +674,10 @@ function seedExampleData(database) {
           species: "Aedes",
           subspecies: "aegypti",
           life_stage: "Adult",
-          pool_size: 25,
+          male_count: 10,
+          female_count: 15,
+          total_ind: 25,
+          identification_method: "Morphology",
           collection_date: "2026-02-18",
         },
         sensitiveData: null,

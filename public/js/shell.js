@@ -1,9 +1,10 @@
 import { api, logout } from "./api.js";
 import { isAdmin } from "./permissions.js";
 import { sourceTypeIconBadgeHtml } from "./source-icons.js";
+import { setStatusMessage } from "./status.js";
 
 const MODE_KEY = "lims_mode";
-const SOURCE_TYPES_CACHE_KEY = "lims_source_types_cache_v1";
+const SOURCE_TYPES_CACHE_KEY = "lims_source_types_cache_v4";
 let sourceTypesPromise = null;
 
 const NAV_LINKS = [
@@ -63,7 +64,13 @@ async function refreshSourceTypes() {
 export async function requireAuth() {
   try {
     const payload = await api("/api/auth/me", { method: "GET" });
-    return payload.user;
+    const user = payload.user;
+    const currentPath = window.location.pathname;
+    if (user?.forcePasswordChange && currentPath !== "/profile.html") {
+      window.location.href = "/profile.html?forcePasswordChange=1#security";
+      return null;
+    }
+    return user;
   } catch {
     window.location.href = "/login.html";
     return null;
@@ -227,10 +234,5 @@ export async function wireShell({ activeKey, user, pageTitle, onModeChange }) {
 
 export function showStatus(message, isError = false) {
   const status = document.getElementById("status");
-  if (!status) {
-    return;
-  }
-
-  status.textContent = message || "";
-  status.classList.toggle("error", Boolean(isError));
+  setStatusMessage(status, message, isError);
 }

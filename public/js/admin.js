@@ -1,4 +1,4 @@
-import { api, getToken } from "./api.js";
+import { api, getToken, setToken } from "./api.js";
 import { requireAuth, showStatus, wireShell } from "./shell.js";
 import { createDataTableController } from "./table-tools.js";
 import { getTeamColorStyle, renderTeamBadge } from "./team-colors.js";
@@ -21,6 +21,9 @@ const state = {
 
 const els = {
   pendingUsers: document.getElementById("pending-users"),
+  createUserForm: document.getElementById("admin-create-user-form"),
+  createUserTeams: document.getElementById("admin-create-user-teams"),
+  createdAccountPanel: document.getElementById("admin-created-account-panel"),
   usersQuery: document.getElementById("admin-users-query"),
   usersList: document.getElementById("admin-users-list"),
   detailPanel: document.getElementById("admin-user-detail-panel"),
@@ -44,6 +47,7 @@ const els = {
   liveDbMeta: document.getElementById("admin-live-db-meta"),
   backupList: document.getElementById("admin-backup-list"),
   saveButton: document.getElementById("admin-user-save-btn"),
+  deleteUserButton: document.getElementById("admin-user-delete-btn"),
 };
 
 function escapeHtml(value) {
@@ -196,6 +200,37 @@ function renderTeamMembershipEditor() {
   }
 }
 
+function renderCreateTeamMembershipEditor() {
+  if (!state.teams.length) {
+    els.createUserTeams.innerHTML = `<p class="muted">No teams available.</p>`;
+    return;
+  }
+
+  els.createUserTeams.innerHTML = state.teams
+    .map((team) => {
+      return `
+        <label class="grant-row admin-team-row">
+          <input type="checkbox" data-create-account-team-enabled value="${team.id}" />
+          <span>${renderTeamBadge(team.id, team.name, team.colorKey)}</span>
+          <select data-create-account-team-role="${team.id}" disabled>
+            <option value="MEMBER" selected>MEMBER</option>
+            <option value="LEAD">LEAD</option>
+          </select>
+        </label>
+      `;
+    })
+    .join("");
+
+  for (const checkbox of els.createUserTeams.querySelectorAll("[data-create-account-team-enabled]")) {
+    checkbox.addEventListener("change", () => {
+      const roleSelect = els.createUserTeams.querySelector(`[data-create-account-team-role="${checkbox.value}"]`);
+      if (roleSelect) {
+        roleSelect.disabled = !checkbox.checked;
+      }
+    });
+  }
+}
+
 function renderDetailPanel() {
   if (!state.selectedUser) {
     els.detailPanel.classList.add("hidden");
@@ -214,6 +249,11 @@ function renderDetailPanel() {
   els.userForm.elements.newPassword.value = "";
   els.userForm.elements.role.value = state.selectedUser.role || "TECHNICIAN";
   els.userForm.elements.status.value = state.selectedUser.status || "ACTIVE";
+  if (els.deleteUserButton) {
+    const deletingSelf = Number(state.user?.id) === Number(state.selectedUser.id);
+    els.deleteUserButton.disabled = deletingSelf;
+    els.deleteUserButton.title = deletingSelf ? "You cannot delete your own account" : "";
+  }
 
   renderTeamMembershipEditor();
   renderSelectedUserTokens();
@@ -233,6 +273,24 @@ function renderCreatedToken(payload = null) {
       <span class="muted">Visible only once</span>
     </div>
     <div class="token-created-value">${escapeHtml(payload.token)}</div>
+  `;
+}
+
+function renderCreatedAccount(payload = null) {
+  if (!payload?.temporaryPassword || !payload?.user) {
+    els.createdAccountPanel.classList.add("hidden");
+    els.createdAccountPanel.innerHTML = "";
+    return;
+  }
+
+  els.createdAccountPanel.classList.remove("hidden");
+  els.createdAccountPanel.innerHTML = `
+    <div class="token-created-head">
+      <strong>Invite created</strong>
+      <span class="muted">Visible only once</span>
+    </div>
+    <div><strong>${escapeHtml(payload.user.username)}</strong> • ${escapeHtml(payload.user.email || "-")}</div>
+    <div class="token-created-value">${escapeHtml(payload.temporaryPassword)}</div>
   `;
 }
 
@@ -335,18 +393,30 @@ function renderBackups() {
   state.backupsTableTools?.refresh();
 }
 
-function collectTeamMemberships() {
-  return Array.from(els.userTeams.querySelectorAll("[data-account-team-enabled]"))
+function collectMemberships(container, enabledSelector, roleSelector) {
+  return Array.from(container.querySelectorAll(enabledSelector))
     .filter((input) => input.checked)
     .map((input) => {
       const teamId = Number(input.value);
-      const roleSelect = els.userTeams.querySelector(`[data-account-team-role="${input.value}"]`);
+      const roleSelect = container.querySelector(`${roleSelector}${input.value}"]`);
       return {
         teamId,
         membershipRole: roleSelect?.value || "MEMBER",
       };
     })
     .filter((membership) => Number.isInteger(membership.teamId) && membership.teamId > 0);
+}
+
+function collectTeamMemberships() {
+  return collectMemberships(els.userTeams, "[data-account-team-enabled]", "[data-account-team-role=\"");
+}
+
+function collectCreateTeamMemberships() {
+  return collectMemberships(
+    els.createUserTeams,
+    "[data-create-account-team-enabled]",
+    "[data-create-account-team-role=\""
+  );
 }
 
 async function loadAdminData({ preserveSelected = true } = {}) {
@@ -369,6 +439,7 @@ async function loadAdminData({ preserveSelected = true } = {}) {
   renderUsers();
   renderAllTokens();
   renderBackups();
+  renderCreateTeamMembershipEditor();
 
   if (!preserveSelected || !state.selectedUserId) {
     state.selectedUserId = null;
@@ -503,6 +574,77 @@ function wireFormSubmit() {
       state.selectedUser = response.user;
       showStatus(`Account ${state.selectedUserId} updated`);
       await loadAdminData({ preserveSelected: true });
+    } catch (error) {
+      showStatus(error.message, true);
+    }
+  });
+}
+
+function wireDeleteUserAction() {
+  els.deleteUserButton?.addEventListener("click", async () => {
+    if (!state.selectedUserId || !state.selectedUser) {
+      showStatus("Select an account first", true);
+      return;
+    }
+
+    if (Number(state.user?.id) === Number(state.selectedUserId)) {
+      showStatus("You cannot delete your own account", true);
+      return;
+    }
+
+    const accountLabel = `${state.selectedUser.username} (#${state.selectedUser.id})`;
+    const confirmed = window.confirm(
+      `Delete account ${accountLabel}? This action is permanent and cannot be undone.`
+    );
+    if (!confirmed) {
+      return;
+    }
+
+    try {
+      const payload = await api(`/api/admin/users/${state.selectedUserId}`, {
+        method: "DELETE",
+      });
+      const deletedUsername = payload?.deletedUser?.username || state.selectedUser.username;
+      state.selectedUserId = null;
+      state.selectedUser = null;
+      state.selectedUserTokens = [];
+      renderDetailPanel();
+      await loadAdminData({ preserveSelected: false });
+      showStatus(`Account ${deletedUsername} deleted`);
+    } catch (error) {
+      showStatus(error.message, true);
+    }
+  });
+}
+
+function wireCreateUserForm() {
+  els.createUserForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+
+    const formData = new FormData(els.createUserForm);
+    const payload = {
+      username: formData.get("username"),
+      fullName: formData.get("fullName"),
+      email: formData.get("email"),
+      role: formData.get("role"),
+      teamMemberships: collectCreateTeamMemberships(),
+    };
+
+    try {
+      const response = await api("/api/admin/users", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      els.createUserForm.reset();
+      renderCreateTeamMembershipEditor();
+      renderCreatedAccount(response);
+      await loadAdminData({ preserveSelected: true });
+      showStatus(
+        response.emailSent === false && response.emailError
+          ? `${response.message}. ${response.emailError}`
+          : response.message || `Account ${response.user.username} created`,
+        response.emailSent === false
+      );
     } catch (error) {
       showStatus(error.message, true);
     }
@@ -653,8 +795,12 @@ function wireBackupActions() {
           method: "POST",
           body: JSON.stringify({}),
         });
-        await loadAdminData({ preserveSelected: true });
-        showStatus(`${payload.message}. Safety backup: ${payload.safetyBackup.fileName}`);
+        sessionStorage.setItem(
+          "lims_restore_notice",
+          `${payload.message}. Safety backup: ${payload.safetyBackup.fileName}. Please sign in again.`
+        );
+        setToken(null);
+        window.location.href = "/login.html?restored=1";
         return;
       }
 
@@ -701,8 +847,10 @@ async function init() {
       searchInput: els.backupQuery,
     });
     wirePendingActions();
+    wireCreateUserForm();
     wireUserListActions();
     wireFormSubmit();
+    wireDeleteUserAction();
     wireTokenActions();
     wireBackupActions();
     await loadAdminData({ preserveSelected: false });
