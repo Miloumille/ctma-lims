@@ -209,6 +209,15 @@ function addRoute(method, routePath, options, handler) {
   });
 }
 
+// Unauthenticated health endpoint used by Fly.io's machine health checks and
+// by any external uptime monitor. Runs a cheap `SELECT 1` so the endpoint
+// fails when the SQLite database is unreadable (e.g. missing volume mount),
+// not just when the HTTP server is up.
+addRoute("GET", "/api/health", { auth: false }, async () => {
+  getOne("SELECT 1 AS ok");
+  return { ok: true, service: "ctma-lims" };
+});
+
 function getAuthToken(req) {
   const authHeader = String(req.headers.authorization || "").trim();
   if (authHeader) {

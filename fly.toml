@@ -1,0 +1,62 @@
+# Fly.io configuration for CTMA LIMS
+#
+# Architecture:
+#   - single Node.js container in a Fly Machine (shared-cpu-1x, 512 MB)
+#   - SQLite database + backups live on a persistent Fly volume mounted at /data
+#   - HTTPS terminated by Fly's edge, forced on all requests
+#   - auto-stop when idle to keep costs near zero, auto-start on first request
+#
+# Deploy:
+#   fly deploy
+#
+# First-time provisioning (run once, in order):
+#   fly launch --copy-config --no-deploy     # create the app from this config
+#   fly volumes create ctma_data --size 1    # 1 GB persistent disk for SQLite
+#   fly secrets set BOOTSTRAP_ADMIN_PASSWORD=<strong-pw> CORS_ORIGIN=https://<your-domain>
+#   fly deploy
+
+# NOTE: `app` is intentionally left as a placeholder. `fly launch --copy-config`
+# will prompt you to pick a unique name and write it back here. Fly app names
+# are globally unique across all Fly users.
+app = "ctma-lims-REPLACE-ME"
+primary_region = "cdg"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  PORT = "3000"
+  BIND_HOST = "0.0.0.0"
+  DB_PATH = "/data/lims.db"
+  BACKUP_DIR = "/data/backups"
+  # Bootstrap admin for the very first boot. Change the password immediately
+  # after first login — and/or override via `fly secrets set` before deploy.
+  BOOTSTRAP_ADMIN_ENABLED = "true"
+  BOOTSTRAP_ADMIN_USERNAME = "admin"
+  BOOTSTRAP_ADMIN_FULL_NAME = "System Administrator"
+  # APP_BASE_URL, CORS_ORIGIN, BOOTSTRAP_ADMIN_PASSWORD, and SMTP_* should be
+  # set via `fly secrets set` so they don't live in git. The app reads them
+  # automatically from the environment.
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+    method = "get"
+    path = "/api/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+[mounts]
+  source = "ctma_data"
+  destination = "/data"
