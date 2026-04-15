@@ -15,10 +15,7 @@
 #   fly secrets set BOOTSTRAP_ADMIN_PASSWORD=<strong-pw> CORS_ORIGIN=https://<your-domain>
 #   fly deploy
 
-# NOTE: `app` is intentionally left as a placeholder. `fly launch --copy-config`
-# will prompt you to pick a unique name and write it back here. Fly app names
-# are globally unique across all Fly users.
-app = "ctma-lims-REPLACE-ME"
+app = "ctma-lims-gblblife"
 primary_region = "cdg"
 
 [build]
