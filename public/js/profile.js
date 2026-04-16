@@ -122,6 +122,66 @@ async function init() {
     return;
   }
 
+  // Populate the basic account fields and register the password-change form
+  // BEFORE any network calls that could be blocked by the force-password-change
+  // middleware (CR-02). Without this, a fresh bootstrap admin would be unable
+  // to satisfy the force-change requirement because /api/auth/tokens and
+  // /api/source-types are blocked, causing init() to throw and early-return
+  // before the password form handler is attached.
+  setAccountForm(user);
+  loadLocalPreferences();
+
+  const forcePasswordChange =
+    user.forcePasswordChange ||
+    new URLSearchParams(window.location.search).get("forcePasswordChange") === "1";
+
+  if (forcePasswordChange) {
+    els.passwordRequired.classList.remove("hidden");
+    els.passwordRequired.textContent = "Password change required before continuing.";
+    showStatus("Password change required before continuing.", true);
+  } else {
+    els.passwordRequired.classList.add("hidden");
+    els.passwordRequired.textContent = "";
+  }
+
+  // Attach the password form handler immediately — this is the ONE action a
+  // force-change user is allowed to take, and it must work even if every
+  // other async setup step below fails.
+  els.passwordForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+
+    if (els.newPassword.value !== els.confirmPassword.value) {
+      showStatus("Password confirmation does not match", true);
+      return;
+    }
+
+    try {
+      await changePassword(els.currentPassword.value, els.newPassword.value);
+      els.passwordForm.reset();
+      els.passwordRequired.classList.add("hidden");
+      els.passwordRequired.textContent = "";
+      const url = new URL(window.location.href);
+      url.searchParams.delete("forcePasswordChange");
+      window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+      showStatus("Password updated. Reloading…");
+      // After a successful password change the force_password_change flag is
+      // cleared server-side; reload so the rest of the page (shell, tokens,
+      // source types) can load without the middleware blocking anything.
+      setTimeout(() => window.location.reload(), 600);
+    } catch (error) {
+      showStatus(error.message, true);
+    }
+  });
+
+  // Everything below is optional setup that is NOT required for the
+  // force-password-change flow. When the user is force-changing we skip it
+  // entirely, since wireShell() loads /api/source-types and loadTokens()
+  // loads /api/auth/tokens — both blocked by the CR-02 middleware until a
+  // real password is set.
+  if (forcePasswordChange) {
+    return;
+  }
+
   try {
     await wireShell({
       activeKey: "profile",
@@ -138,18 +198,7 @@ async function init() {
       },
     });
 
-    setAccountForm(user);
-    loadLocalPreferences();
     els.prefDefaultMode.value = getActiveMode();
-    const forcePasswordChange = new URLSearchParams(window.location.search).get("forcePasswordChange") === "1";
-    if (user.forcePasswordChange || forcePasswordChange) {
-      els.passwordRequired.classList.remove("hidden");
-      els.passwordRequired.textContent = "Password change required before continuing.";
-      showStatus("Password change required before continuing.", true);
-    } else {
-      els.passwordRequired.classList.add("hidden");
-      els.passwordRequired.textContent = "";
-    }
     await loadTokens();
   } catch (error) {
     showStatus(error.message, true);
